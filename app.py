@@ -32,6 +32,9 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import time  # v2.0.0: sync worker pacing and retry backoff
 import urllib.request
 import queue  # v2.0.0: local commit actions awaiting forwarding to the passive board
+import zipfile  # v2.5.0: in-card archive listings (zip)
+import tarfile  # v2.5.0: in-card archive listings (tar/tgz/gz-tarball)
+import gzip     # v2.5.0: single-file gzip archives
 
 # Frozen (PyInstaller/Nuitka .exe): __file__ points into a temp unpack dir,
 # so anchor on the executable itself; plain `python app.py` keeps old behavior.
@@ -194,7 +197,168 @@ PREVIEW_TYPES = {
     ".mp4": "media", ".webm": "media",
     ".ogg": "media", ".oga": "media", ".mp3": "media", ".wav": "media",
     ".flac": "media", ".m4a": "media", ".opus": "media", ".aac": "media",
+    # v2.5: archive content listing (server-generated text via stdlib - never extracted)
+    ".zip": "archive", ".tar": "archive", ".tgz": "archive", ".gz": "archive",
 }
+
+
+def _fmt_size(n: int) -> str:
+    """v2.5.0: human-readable byte size for archive listings (KB/MB/GB, one decimal)."""
+    if n >= 1 << 30:
+        return f"{n / (1 << 30):.1f} GB"
+    if n >= 1 << 20:
+        return f"{n / (1 << 20):.1f} MB"
+    if n >= 1 << 10:
+        return f"{n / (1 << 10):.1f} KB"
+    return f"{n} B"
+
+
+def _is_archive_name(name: str) -> bool:
+    """v2.5.0: an archive container OR one of its split volumes (backup.zip.001 / backup.tar.z01).
+
+    Used both where the preview type is assigned at post time and by the ?list=1 gate, so a
+    posted volume part gets the same 'split hint' card as a regular .zip."""
+    low = name.lower()
+    # compression wrappers (.gz / .tgz) are NOT containers - they cannot have split
+    # volume parts, so only zip/tar bases qualify here; their previews still work.
+    if low.endswith((".zip", ".tar")):
+        return True
+    head, dot, last = low.rpartition(".")
+    # NNN-style (zip parts) and zNN-style (WinZip .z01 / tarball .z01 splits) on a container base
+    if not dot or not (last.isdigit() or (len(last) > 2 and last[0] == "z" and last[1:].isdigit())):
+        return False
+    return head.endswith((".zip", ".tar"))
+
+
+def _split_volumes_on_disk(real: str, last_segment: str):
+    """v2.5.0: sibling volume parts of this split on disk - None when there are none.
+
+    A part is a sibling only if its base name matches (case-insensitive), so .zip and .tar
+    splits sharing a directory never get mixed up; digit (.NNN) and zNN segments both count."""
+    head, _dot, _last = os.path.basename(real).rpartition(".")
+    siblings = sorted(p for p in os.listdir(os.path.dirname(real))
+                      if _is_archive_name(p)
+                      and (p[:-len(last_segment)].lower() + "." == head.lower() + "."
+                           or p.startswith(head + ".")))
+    return siblings
+
+
+def _archive_listing(real: str, name: str):
+    """v2.5.0: plain-text listing of an archive for in-card preview (stdlib only).
+
+    Rendered as a directory tree: root-level entries get the folder/page glyphs, everything
+    below them uses ├─ / └─ connectors (no repeated path prefixes), sizes on files only.
+    The listing is capped server-side like plain text: 19 entry lines plus one ellipsis tail
+    line = the same full 20-line budget a text preview shows in its card. Splits (.zip.001 /
+    .tar.z01) cannot open - report how
+    many volume parts exist on disk instead.
+
+    Returns (text, ok). A tar opened with r:* covers .tar and .tgz; a bare .gz that is not a
+    tarball is treated as one gzip-wrapped file."""
+    FOLDER = "\U0001F4C1  "
+    PAGE = "\U0001F4C4   "
+    MAX_LINES = 19                    # entry-line cap; the ellipsis tail line makes exactly 20 - same budget as text previews
+    try:
+        # plain .zip; digit parts (.002) AND WinZip-style zNN parts also arrive here when their
+        # zip/tar base is a known container - BadZipFile/TarError below turns them into hints.
+        entries = []
+        if name.lower().endswith(".zip") or (_is_archive_name(name)
+                                             and not name.lower().endswith((".tar", ".tgz", ".gz"))):
+            # plain .zip - a split volume (.001) also arrives here when its zip part is first
+            with zipfile.ZipFile(real) as z:
+                for info in sorted(z.infolist(), key=lambda i: (not i.is_dir(), i.filename.lower())):
+                    entries.append((info.filename.replace("\\", "/"), info.is_dir(),
+                                    0 if info.is_dir() else info.file_size))
+        else:
+            with tarfile.open(real, mode="r:*") as t:  # r:* auto-detects gzip/bzip2/xz wrappers
+                for m in sorted(t.getmembers(), key=lambda x: (not x.isdir(), x.name.lower())):
+                    entries.append((m.name.replace("\\", "/"), m.isdir(),
+                                    0 if m.isdir() else m.size))
+        # implicit tree from paths - archives rarely list parent dirs, so create them on demand.
+        # Each map level is a bare name -> node dict; a node's own contents live under its
+        # "children" key, and _walk recurses by handing that children map down verbatim,
+        # exactly like the top-level call. No special case for depth 0 vs. deeper levels.
+        root_children = {}   # depth-0 entries; same bare name -> node shape every nd["children"] below it has
+        for path, is_dir, size in entries:
+            segs = [seg for seg in path.split("/") if seg]
+            if not segs:                                   # a stray "/" root entry - nothing to attach
+                continue
+            cmap = root_children
+            for part in segs[:-1]:                         # intermediate folders - implicit dirs on demand,
+                node = cmap.setdefault(part, {"children": {}, "is_dir": False, "size": 0})
+                cmap = node["children"]                    # always descended via the dedicated children map so
+                                                           # name keys and reserved metadata never share one dict again
+            node = cmap.setdefault(segs[-1], {"children": {}, "is_dir": False, "size": 0})
+            node["is_dir"] = node["is_dir"] or is_dir      # final segment: the entry itself (file or explicit dir)
+            node["size"] = max(node["size"], size)         # duplicate names: keep the bigger listing
+        lines, omitted = [], [0]
+
+        def _sorted_children(children_dict):
+            """Folder-first then alphabetical at every depth. Input is the bare name -> node map.
+            A node counts as a folder if it says so explicitly OR still has children of its own
+            (implicit parents created on demand for paths like a/b/c.txt never get an explicit dir entry)."""
+            def _is_folder(nd): return nd["is_dir"] or bool(nd["children"])
+            return sorted(children_dict.items(),
+                          key=lambda kv: (not _is_folder(kv[1]), kv[0].lower()))
+
+        def _count_entries(dct):
+            """Total entries in a children map including every descendant level."""
+            return sum(1 + _count_entries(nd["children"]) for nd in dct.values())
+
+        def _walk(children_dict, prefix="", depth=0):
+            """Recursive DFS tree walk. Emits one line per entry until the 20-line budget is
+            spent. Depth-0 (root) entries are drawn bare; every deeper level uses ├─ / └─
+            connectors plus ancestor continuation prefixes so subfolder trees stay readable."""
+            items = _sorted_children(children_dict)
+            for idx, (cname, cdata) in enumerate(items):
+                if len(lines) >= MAX_LINES:
+                    # count this entry plus everything still queued behind it at any depth
+                    omitted[0] += sum(1 + _count_entries(cdata_tail["children"])
+                                     for _cname, cdata_tail in items[idx:])
+                    break
+                conn = "" if depth == 0 else ("\u2514\u2500 " if idx == len(items) - 1 else "\u251c\u2500 ")
+                glyph = FOLDER if cdata["is_dir"] or bool(cdata["children"]) else PAGE
+                tail = f"  ({_fmt_size(cdata['size'])})" if not cdata["is_dir"] and not cdata["children"] else ""
+                lines.append(prefix + conn + glyph + cname + tail)
+                # build the continuation prefix for this node's own children:
+                # non-final siblings keep a │ column; final siblings leave it blank
+                cont = prefix + (("\u2502   " if idx < len(items) - 1 else "    ") if depth > 0 else "")
+                # always recurse when children exist: a budget-exhausted inner walk still runs
+                # its top-of-loop count so the last emitted folder's subtree lands in omitted
+                if cdata["children"]:
+                    _walk(cdata["children"], cont, depth + 1)
+        _walk(root_children)
+        text = "\n".join(lines)
+        if omitted[0] > 0:
+            text += f"\n\u2026 {omitted[0]} more entr{'y' if omitted[0] == 1 else 'ies'}"
+        return (text, True)
+    except zipfile.BadZipFile:
+        head, dot, last = name.rpartition(".")
+        if _is_archive_name(name):                   # split volume (.zip.001 / .tar.z01 etc.) - list the sibling parts found
+            siblings = _split_volumes_on_disk(real, last)
+            if len(siblings) > 1:                    # real split archive -> name every part present on disk
+                return (f"\u2026 split archive ({len(siblings)} volume{'s' if len(siblings) == 1 else 's'} on disk):\n"
+                        + "\n".join(PAGE + s for s in siblings), True)
+            return (f"{last}: split-volume part - the other parts are missing", False)
+        return ("not a readable archive - download below", False)          # plain .zip that won't open
+    except tarfile.TarError:
+        if name.lower().endswith(".gz") and not name.lower().endswith((".tgz", ".tar.gz")):
+            # bare .gz whose content is not a tarball at all = one compressed plain file
+            try:
+                with gzip.open(real, mode="rb") as _g:
+                    return (PAGE + os.path.basename(name)[: -len(".gz")] + f"  ({_fmt_size(os.path.getsize(real))})", True)
+            except OSError:
+                pass
+        if _is_archive_name(name):                   # split volume (.zip.NNN / .tar.zNN) on a container base
+            head, dot, last = name.rpartition(".")
+            siblings = _split_volumes_on_disk(real, last)
+            if len(siblings) > 1:                    # real split archive -> name every part present on disk
+                return (f"\u2026 split archive ({len(siblings)} volume{'s' if len(siblings) == 1 else 's'} on disk):\n"
+                        + "\n".join(PAGE + s for s in siblings), True)
+            return (f"{last}: split-volume part - the other parts are missing", False)
+    except OSError as e:
+        return (f"archive listing failed ({e})", False)
+    return (f"{name}: unknown archive format or corrupted file", False)
 
 
 def load_config() -> dict:
@@ -641,8 +805,9 @@ def describe_attach(local_path: str | None) -> dict | None:
         return None
     name = os.path.basename(real)
     ext = os.path.splitext(name)[1].lower()
+    ptype = PREVIEW_TYPES.get(ext) or ("archive" if _is_archive_name(name) else None)  # v2.5: split volumes too
     return {"url": "/files/" + quote(name), "name": name,
-            "is_image": ext in IMAGE_EXTS, "preview": PREVIEW_TYPES.get(ext)}
+            "is_image": ext in IMAGE_EXTS, "preview": ptype}
 
 
 # v1.16.2 - paperclip attachments ALWAYS upload chunk-by-chunk (see /upload/init,
@@ -2138,6 +2303,15 @@ if (window.TB_RO) { document.querySelectorAll(".composer, .del").forEach(functio
     h.textContent = "… open the file for full content";
     return h;
   }
+  async function renderArchive(slot) {                   // v2.5: ask server for the tree listing -> capped <pre>
+    var r = await fetch(slot.dataset.url + "?list=1");   // like plain text: first ~20 lines, smaller font
+    if (!r.ok) throw new Error("listing HTTP " + r.status);
+    var lines = (await r.text()).split(/\r?\n/).slice(0, 20);
+    slot.innerHTML = "";
+    var pre = document.createElement("pre");
+    pre.textContent = lines.join("\n") + (lines.length ? "…" : "");
+    slot.appendChild(pre);
+  }
   async function render(slot) {                           // dispatch on data-type, fail soft
     try {
       var t = slot.dataset.type;
@@ -2150,6 +2324,7 @@ if (window.TB_RO) { document.querySelectorAll(".composer, .del").forEach(functio
       else if (t === "text") await renderText(slot);
       else if (t === "html") renderIframe(slot);
       else if (t === "media") renderMedia(slot);
+      else if (t === "archive") await renderArchive(slot);   // v2.5: server-generated listing
     } catch (e) {                                         // one broken file must not kill the page
       console.warn("preview failed:", slot.dataset.url, e);
       slot.textContent = "(preview unavailable - download below)";
@@ -2417,10 +2592,11 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
    text lines that exceed a card. */
 .preview-slot { display: block; width: 100%; box-sizing: border-box;
   padding: 8px 10px; margin: 4px 0; overflow: hidden; }
-/* plain-text previews (log/csv/ini/...): small mono, hard-capped - long lines clip at the card
-   edge, the bottom stops after ~230 px of preview instead of stretching the tilt */
+/* plain-text + archive previews (log/csv/ini/listings...): small mono, hard-capped - long
+   lines clip at the card edge. 348 px = exactly 20 lines x 17.4 px (12px font x 1.45), so the
+   full server-side 20-line budget stays visible instead of being clipped after ~13 lines */
 .preview-slot pre { font-size: 12px; line-height: 1.45;
-  white-space: pre; overflow: hidden; max-height: 230px; }
+  white-space: pre; overflow: hidden; max-height: 348px; }
 /* markdown / docx previews share one slightly smaller font and a bottom cap - right side is
    clipped by the slot's own overflow rule above */
 .preview-slot[data-type="markdown"], .preview-slot[data-type="office"] { font-size: 13px;
@@ -2978,6 +3154,15 @@ class Handler(BaseHTTPRequestHandler):
                 contained = False
             if not contained or not os.path.isfile(real):
                 self._send(404, b"Not found")
+                return
+            # v2.5: ?list=1 asks for the in-card preview of an archive - a generated text/plain listing, never raw bytes (plain download stays unchanged).
+            if _is_archive_name(name) and parse_qs(parsed.query).get("list") == ["1"]:  # v2.5: containers + volumes
+                try:  # fail-soft: a listing problem degrades to a note, never a 404 the browser can't display
+                    listing_text, _ok = _archive_listing(real, name)
+                except Exception as e:
+                    listing_text = f"listing failed ({e}) - download below"
+                self._send(200, listing_text.encode("utf-8"),
+                           {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"})
                 return
             ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
             size = os.path.getsize(real)
