@@ -197,9 +197,10 @@ PREVIEW_TYPES = {
     ".mp4": "media", ".webm": "media",
     ".ogg": "media", ".oga": "media", ".mp3": "media", ".wav": "media",
     ".flac": "media", ".m4a": "media", ".opus": "media", ".aac": "media",
-    # v2.5: archive content listing (server-generated text - never extracted; .7z via lazy py7zr import)
+    # v2.5: archive content listing (server-generated text - never extracted; .7z via lazy py7zr,
+    # .rar via lazy rarfile - both read headers only and degrade to one honest card line if absent)
     ".zip": "archive", ".tar": "archive", ".tgz": "archive", ".gz": "archive",
-    ".7z": "archive",
+    ".7z": "archive", ".rar": "archive",
 }
 
 
@@ -246,7 +247,10 @@ def _split_volumes_on_disk(real: str, last_segment: str):
 
 def _archive_listing(real: str, name: str):
     """v2.5.0: plain-text listing of an archive for in-card preview (stdlib; .7z via lazy
-    py7zr import that degrades to one honest card line when the wheel is absent).
+    py7zr import; .rar via lazy rarfile - both degrade to one honest card line when the lib is absent).
+
+    Rar files return explicit directory entries (unlike zip/tar which imply them); the setdefault
+    node merge below dedupes those into single nodes, so the tree walker stays untouched.
 
     Rendered as a directory tree: root-level entries get the folder/page glyphs, everything
     below them uses ├─ / └─ connectors (no repeated path prefixes), sizes on files only.
@@ -281,6 +285,23 @@ def _archive_listing(real: str, name: str):
                 return ("py7zr not installed on this board", False)
             except Exception:                      # corrupt container / password-protected archive etc.
                 return ("unreadable or protected 7z - download below", False)
+        elif name.lower().endswith(".rar"):
+            # rar needs rarfile - imported lazily like py7zr; infolist() reads header metadata only and
+            # never decompresses anything (WinRAR/unrar.dll would be required for extraction, which cards don't do)
+            try:
+                import rarfile
+                with rarfile.RarFile(real) as rf:
+                    for fi in sorted(rf.infolist(), key=lambda f: (not f.is_dir(), f.filename.lower())):
+                        entries.append((fi.filename.replace("\\", "/"), fi.is_dir(),
+                                        0 if fi.is_dir() else fi.file_size))
+            except ImportError:
+                if not getattr(_archive_listing, "_rarfile_warned", False):   # one warning per process, never per render
+                    _archive_listing._rarfile_warned = True
+                    log.warning("rar preview unavailable - rarfile missing from interpreter; pip install rarfile (dev) or add collect_all('rarfile') to tiltboard.spec before exe rebuild")
+                return ("rarfile not installed on this board", False)
+            except Exception as e:                 # corrupt container / password-protected archive etc.
+                log.warning("rar listing failed for %s - %r", name, e)   # full detail to server console; card stays short
+                return ("unreadable or protected rar - download below", False)
         elif name.lower().endswith(".zip") or (_is_archive_name(name)
                                                and not name.lower().endswith((".tar", ".tgz", ".gz"))):
             # plain .zip - a split volume (.001) also arrives here when its zip part is first
@@ -3175,10 +3196,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b"Not found")
                 return
             # v2.5: ?list=1 asks for the in-card preview of an archive - a generated text/plain listing, never raw bytes (plain download stays unchanged).
-            # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z) OR _is_archive_name() - the name check still catches
+            # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z/.rar) OR _is_archive_name() - the name check still catches
             # split-volume parts like .zip.001 whose bare extension is not in the map, so both classifications stay in sync.
             if ((PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "archive" or _is_archive_name(name))
-                    and parse_qs(parsed.query).get("list") == ["1"]):  # v2.5: containers + volumes (+ .7z via PREVIEW_TYPES)
+                    and parse_qs(parsed.query).get("list") == ["1"]):  # v2.5: containers + volumes (+ .7z/.rar via PREVIEW_TYPES)
                 try:  # fail-soft: a listing problem degrades to a note, never a 404 the browser can't display
                     listing_text, _ok = _archive_listing(real, name)
                 except Exception as e:
