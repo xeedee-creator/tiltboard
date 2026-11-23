@@ -197,8 +197,9 @@ PREVIEW_TYPES = {
     ".mp4": "media", ".webm": "media",
     ".ogg": "media", ".oga": "media", ".mp3": "media", ".wav": "media",
     ".flac": "media", ".m4a": "media", ".opus": "media", ".aac": "media",
-    # v2.5: archive content listing (server-generated text via stdlib - never extracted)
+    # v2.5: archive content listing (server-generated text - never extracted; .7z via lazy py7zr import)
     ".zip": "archive", ".tar": "archive", ".tgz": "archive", ".gz": "archive",
+    ".7z": "archive",
 }
 
 
@@ -244,7 +245,8 @@ def _split_volumes_on_disk(real: str, last_segment: str):
 
 
 def _archive_listing(real: str, name: str):
-    """v2.5.0: plain-text listing of an archive for in-card preview (stdlib only).
+    """v2.5.0: plain-text listing of an archive for in-card preview (stdlib; .7z via lazy
+    py7zr import that degrades to one honest card line when the wheel is absent).
 
     Rendered as a directory tree: root-level entries get the folder/page glyphs, everything
     below them uses ├─ / └─ connectors (no repeated path prefixes), sizes on files only.
@@ -262,8 +264,25 @@ def _archive_listing(real: str, name: str):
         # plain .zip; digit parts (.002) AND WinZip-style zNN parts also arrive here when their
         # zip/tar base is a known container - BadZipFile/TarError below turns them into hints.
         entries = []
-        if name.lower().endswith(".zip") or (_is_archive_name(name)
-                                             and not name.lower().endswith((".tar", ".tgz", ".gz"))):
+        if name.lower().endswith(".7z"):
+            # 7z needs py7zr - imported lazily so a wheel-less environment degrades to one honest
+            # card line; list() reads directory-header metadata only and never decompresses anything.
+            try:
+                import py7zr
+                with py7zr.SevenZipFile(real, mode="r") as z:
+                    for fi in sorted(z.list(), key=lambda f: (not f.is_directory, f.filename.lower())):
+                        entries.append((fi.filename.replace("\\", "/"), fi.is_directory,
+                                        0 if fi.is_directory else (fi.uncompressed or 0)))
+            except ImportError:
+                if not getattr(_archive_listing, "_py7zr_warned", False):   # one warning per process, never per render
+                    _archive_listing._py7zr_warned = True
+                    log.warning("7z preview unavailable - py7zr missing from interpreter; pip install py7zr (dev) or add collect_all('py7zr') to tiltboard.spec before exe rebuild")
+                # fact only, short enough for the card <pre> clip budget: no install directive on a card where no link exists
+                return ("py7zr not installed on this board", False)
+            except Exception:                      # corrupt container / password-protected archive etc.
+                return ("unreadable or protected 7z - download below", False)
+        elif name.lower().endswith(".zip") or (_is_archive_name(name)
+                                               and not name.lower().endswith((".tar", ".tgz", ".gz"))):
             # plain .zip - a split volume (.001) also arrives here when its zip part is first
             with zipfile.ZipFile(real) as z:
                 for info in sorted(z.infolist(), key=lambda i: (not i.is_dir(), i.filename.lower())):
@@ -3156,7 +3175,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b"Not found")
                 return
             # v2.5: ?list=1 asks for the in-card preview of an archive - a generated text/plain listing, never raw bytes (plain download stays unchanged).
-            if _is_archive_name(name) and parse_qs(parsed.query).get("list") == ["1"]:  # v2.5: containers + volumes
+            # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z) OR _is_archive_name() - the name check still catches
+            # split-volume parts like .zip.001 whose bare extension is not in the map, so both classifications stay in sync.
+            if ((PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "archive" or _is_archive_name(name))
+                    and parse_qs(parsed.query).get("list") == ["1"]):  # v2.5: containers + volumes (+ .7z via PREVIEW_TYPES)
                 try:  # fail-soft: a listing problem degrades to a note, never a 404 the browser can't display
                     listing_text, _ok = _archive_listing(real, name)
                 except Exception as e:
