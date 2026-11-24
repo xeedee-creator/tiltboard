@@ -84,6 +84,11 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 
 Preview parsers are tiny local libraries served from the `libs/` folder next to app.py — no external requests ever leave your network.
 
+### Full content on double click (big card)
+Every in-card preview is capped by design, so cards stay light. Double-clicking a tilt opens a **big card** — a full-window, rotation-free copy of that same post showing the format's *complete* content instead of just its opening snippet: the whole archive tree rather than 20 rows, every page of a PDF (each stretched to fill the big card) rather than page 1 only, an RTF document genuinely widened to fit by pixels computed from its own rendering loop, and video tracks filling the zoomed card's full height. The big card sits in a deliberately narrow column **only** when every single line of its content is at most ~80 characters wide (plain text, code, logs, archive trees) — anything wider than that, plus all images/GIFs/BMPs and any HTML document with long lines or heavy layout, automatically switches to full width instead. Double-clicking the big card again — or clicking its new ✕ button in the top-right corner, whose hover hint says "close", not delete — zooms it back down and dismisses it; the rating row still works on the enlarged copy exactly like on the original small card. The wrapper carries its own shadow and border so an opened big card never visually merges with the cards still sitting beneath it.
+
+A small **I-beam toggle** pinned to the big card's top-left corner flips the whole card into text-selection mode: message text, download-link filenames and every preview slot's content become drag-selectable and copyable while rating/delete/close buttons stay locked out of selection. Clicking it again returns the card to normal non-selectable display; while it is on, double-click can no longer accidentally close the card mid-selection-drag (that collision was exactly why this toggle exists separately instead of being folded into the same dblclick gesture). The button's own colour follows whichever theme polarity the page actually uses — detected at open time from the document's computed `color-scheme`, not guessed per stylesheet — so dark themes keep their original look unchanged and light themes get a distinct tinted treatment rather than an inverted icon that disappears against its own panel. HTML previews need one extra trick to close reliably by double-click anywhere outside their rendered text: instead of trusting the browser's native dblclick event (which flapped intermittently *only* on HTML while every other format closed fine through the normal parent-side handler), the page is re-fetched per open as a fresh, script-free sandboxed iframe copy and a tiny injected glue watches for two rapid left mouse-downs to signal "close" back through postMessage.
+
 ## Search
 
 The magnifier icon (left of the settings gear) toggles a search bar that live-filters **all** of chat.txt, not just the visible page. At least three characters activate it; matching tilts render exactly like normal posts and the pagers hide while filtering — closing the bar brings back your usual page view.
@@ -160,23 +165,23 @@ Both run modes also write an application log to **tiltboard.log** next to the ap
 
 `config.json` next to `app.py` (restart required after changes):
 
-| Key                | Meaning                                                                                                                | Fallback when missing or invalid |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| `host`             | bind address; `0.0.0.0` = reachable across the network                                                                 | `0.0.0.0`                        |
-| `port`             | HTTP port                                                                                                              | `8000`                           |
-| `data_folder`      | uploads + `chat.txt`; empty = auto-created `./data`, relative → from app dir, absolute → as-is                         | `<app>/data`                     |
-| `style`            | theme name — any file in `styles/`; default when no visitor preference (cookie) exists                                 | `classic`                        |
-| `rows`             | card **rows** filling one board page; 1–1000                                                                           | `35`                             |
-| `columns`          | cards **side by side** in each row; 1–100                                                                              | `1`                              |
-| `slow_upload`      | slow-network upload switch; paperclip uploads slice ~256 kB, failed chunks retry every ~30 s                           | `0`                              |
-| `debug`            | extended logging switch; `1` logs every action with its parameters and chat.txt line indexes                           | `0`                              |
-| `server_1_sync`    | passive board to mirror, e.g. `http://10.1.1.2:8000`; set only on the active side (see [Sync](#sync-server-to-server)) | sync off                         |
-| `sync_token`       | shared secret for the sync handshake; must be identical on both machines                                               | no token gate                    |
-| `pass_full_access` | password granting full access (post, delete, rate); empty/unset = no login anywhere                                    | auth off                         |
-| `pass_read_only`   | optional second password: read, download and rate only; posting/deleting is server-locked for its holders              | ignored alone                    |
-| `rotation`         | card tilt switch - `0` = every card stays flat (zero angle) while its hover/post animations still run                   | `1`                              |
-| `file_preview`     | in-card content rendering switch - `0` = cards show only the download link, as before v2.4 (image previews unaffected)  | `1`                              |
-| `pass_supervisor`  | highest tier when non-empty: alone can delete a tilt or an "fa:" post; full_access keeps posting/reordering but loses its own deletes while it is set; read_only still browses + rates | no third tier                    |
+| Key                | Meaning                                                                                                                    | Fallback when missing or invalid |
+|--------------------|----------------------------------------------------------------------------------------------------------------------------|----------------------------------|
+| `host`             | bind address; `0.0.0.0` = reachable across the network                                                                     | `0.0.0.0`                        |
+| `port`             | HTTP port                                                                                                                  | `8000`                           |
+| `data_folder`      | uploads + `chat.txt`; empty = auto-created `./data`, relative → from app dir, absolute → as-is                             | `<app>/data`                     |
+| `style`            | theme name — any file in `styles/`; default when no visitor preference (cookie) exists                                     | `classic`                        |
+| `rows`             | card **rows** filling one board page; 1–1000                                                                               | `35`                             |
+| `columns`          | cards **side by side** in each row; 1–100                                                                                  | `1`                              |
+| `slow_upload`      | slow-network upload switch; paperclip uploads slice ~256 kB, failed chunks retry every ~30 s                               | `0`                              |
+| `debug`            | extended logging switch; `1` logs every action with its parameters and chat.txt line indexes                               | `0`                              |
+| `server_1_sync`    | passive board to mirror, e.g. `http://10.1.1.2:8000`; set only on the active side (see [Sync](#sync-server-to-server))     | sync off                         |
+| `sync_token`       | shared secret for the sync handshake; must be identical on both machines                                                   | no token gate                    |
+| `pass_supervisor`  | top tier, non-empty: alone may delete any tilt or an `fa:` post (full-access keeps posting/move but loses its own deletes) | no third tier                    |
+| `pass_full_access` | password granting full access (post, delete, rate); empty/unset = no login anywhere                                        | auth off                         |
+| `pass_read_only`   | optional second password: read, download and rate only; posting/deleting is server-locked for its holders                  | ignored alone                    |
+| `rotation`         | card tilt switch - `0` = every card stays flat (zero angle) while its hover/post animations still run                      | `1`                              |
+| `file_preview`     | in-card content rendering switch - `0` = cards show only the download link, as before v2.4 (image previews unaffected)     | `1`                              |
 
 Out-of-range or non-numeric grid values fall back to the defaults (a warning is printed at startup). Pre-1.7.0 configs keep working: a legacy `max_tilts` key is read as `rows`.
 
