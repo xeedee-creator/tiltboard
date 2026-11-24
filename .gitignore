@@ -11,6 +11,9 @@ dist/
 data/
 chat.txt
 
+# Preview raster cache (wmf/exe/ico PNGs) - regenerates on demand, never commit.
+_cache/
+
 # Logs and local test leftovers (dev server, probes, one-off scripts)
 *.log
 /tiltboard.log.bak*

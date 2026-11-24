@@ -2,6 +2,14 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5] - 2026-11-24
+
+### Added
+- **Archive previews on cards** — `.zip` / `.tar` / `.tgz` / `.gz` listed by the stdlib zipfile and tarfile modules (header only, nothing is ever extracted); `.7z` through a lazy py7zr import and `.rar` through a lazy rarfile import - both list metadata without touching extraction, so no unrar.dll or 7-Zip on PATH is needed. Subfolders render as `├─` / `└─` tree lines under a bare root line; any listing is capped at **20 rows**, with an ellipsis row counting exactly what was cut off and the 📄 download link always sitting below the card.
+- **Cabinets, disk images and installers** — `.cab` and `.iso` entry trees come from a pinned `_libs/libarchive-3.8.11-msvc-x64` DLL loaded through ctypes glue (`LA_LIBRARY_FILEPATH` set before first use); `.msi` lists its component/file tree straight out of the stdlib `_msi` module - zero new wheels on a stock Windows build, and no payload ever leaves the container during preview.
+- **Zero-dependency chain** — py7zr and rarfile are imported lazily at listing time; if either wheel is missing from the interpreter (e.g. an exe rebuilt without `collect_all()` glue), the listing falls through to the vendored libarchive DLL instead of failing. The short fact-only card line appears only when no parser answers at all; the one-shot WARNING with pip and spec-glue detail goes to the server console, never onto a card.
+- **Honest failures** — unreadable or protected containers render one plain error line ("unreadable or protected rar - download below"), never fake rows; split volumes (`.001` / `.zNN`) remain an explicit non-goal and show their usual download cards with no archive hint.
+
 ## [2.4.0] - 2026-11-22
 
 ### Added

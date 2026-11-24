@@ -198,9 +198,10 @@ PREVIEW_TYPES = {
     ".ogg": "media", ".oga": "media", ".mp3": "media", ".wav": "media",
     ".flac": "media", ".m4a": "media", ".opus": "media", ".aac": "media",
     # v2.5: archive content listing (server-generated text - never extracted; .7z via lazy py7zr,
-    # .rar via lazy rarfile - both read headers only and degrade to one honest card line if absent)
+    # .rar via lazy rarfile, both with a libarchive fallback chain since rc4; cab/iso go direct
+    # through pinned libarchive, msi through the stdlib _msi join - all degrade to one honest card line)
     ".zip": "archive", ".tar": "archive", ".tgz": "archive", ".gz": "archive",
-    ".7z": "archive", ".rar": "archive",
+    ".7z": "archive", ".rar": "archive", ".cab": "archive", ".iso": "archive", ".msi": "archive",
 }
 
 
@@ -245,8 +246,41 @@ def _split_volumes_on_disk(real: str, last_segment: str):
     return siblings
 
 
+def _libarchive_entries(real: str):
+    """v2.5 rc4: lazy libarchive listing hop - shared by the direct cab/iso branch and the 7z/rar
+    fallback chains. The pinned DLL is vendored next to app.py (never on PATH); LA_LIBRARY_FILEPATH
+    must point at it BEFORE 'libarchive' is first imported because PyEasyArchive resolves and loads
+    the native library at import time, not per call. Entries are consumed INSIDE the with-block -
+    ctypes handles die when that context exits. Returns [(path, is_dir, size), ...]; None (after one
+    one-shot console warning) when either half of the backend is absent; read errors propagate."""
+    dll = os.path.join(os.path.dirname(__file__), "_libs", "libarchive-3.8.11-msvc-x64", "libarchive.dll")
+    if not os.path.exists(dll):
+        if not getattr(_libarchive_entries, "_warned_nodll", False):   # one warning per process, never per render
+            _libarchive_entries._warned_nodll = True
+            log.warning("libarchive preview unavailable - pinned DLL missing at tiltboard/_libs/libarchive-3.8.11-msvc-x64/libarchive.dll (cab/iso previews and the 7z/rar fallback chains need it)")
+        return None
+    os.environ.setdefault("LA_LIBRARY_FILEPATH", dll)   # setdefault: an ops-set env value still wins
+    try:
+        from libarchive.adapters.archive_read import file_reader   # PyEasyArchive glue - no top-level re-export in 0.4.x
+    except ImportError:
+        if not getattr(_libarchive_entries, "_warned_noglue", False):
+            _libarchive_entries._warned_noglue = True
+            log.warning("libarchive preview unavailable - PyEasyArchive glue missing from interpreter; pip install libarchive==0.4.7 (its wheel build needs LA_LIBRARY_FILEPATH exported first)")
+        return None
+    with file_reader(real) as r:   # read errors raise here -> the caller's except gives the card line
+        entries = []
+        for e in r:                # consume INSIDE the context - pathname/size/filetype dangle after exit
+            nm = (e.pathname or "").replace("\\", "/")
+            if not nm or nm == ".":   # ISO9660 emits a leading '.' root entry - nothing to attach
+                continue
+            is_dir = bool(e.filetype.IFDIR)
+            entries.append((nm, is_dir, 0 if is_dir else int(e.size)))
+        return entries
+
+
 def _archive_listing(real: str, name: str):
-    """v2.5.0: plain-text listing of an archive for in-card preview (stdlib; .7z via lazy
+    """v2.5 rc4: plain-text listing of an archive for in-card preview (stdlib + pinned libarchive DLL;
+    .7z via lazy
     py7zr import; .rar via lazy rarfile - both degrade to one honest card line when the lib is absent).
 
     Rar files return explicit directory entries (unlike zip/tar which imply them); the setdefault
@@ -281,9 +315,15 @@ def _archive_listing(real: str, name: str):
                 if not getattr(_archive_listing, "_py7zr_warned", False):   # one warning per process, never per render
                     _archive_listing._py7zr_warned = True
                     log.warning("7z preview unavailable - py7zr missing from interpreter; pip install py7zr (dev) or add collect_all('py7zr') to tiltboard.spec before exe rebuild")
-                # fact only, short enough for the card <pre> clip budget: no install directive on a card where no link exists
-                return ("py7zr not installed on this board", False)
-            except Exception:                      # corrupt container / password-protected archive etc.
+                try:   # rc4 chain hop - libarchive lists 7z natively when py7zr is absent
+                    entries = _libarchive_entries(real)
+                except Exception as e:
+                    log.warning("7z listing via libarchive failed for %s - %r", name, e)
+                    return ("unreadable or protected 7z - download below", False)
+                if entries is None:   # neither reader on this board at all
+                    return ("no 7z reader installed on this board", False)
+            except Exception as e:                 # corrupt container / password-protected archive etc.
+                log.warning("7z listing failed for %s - %r", name, e)   # full detail to server console; card stays short
                 return ("unreadable or protected 7z - download below", False)
         elif name.lower().endswith(".rar"):
             # rar needs rarfile - imported lazily like py7zr; infolist() reads header metadata only and
@@ -298,10 +338,82 @@ def _archive_listing(real: str, name: str):
                 if not getattr(_archive_listing, "_rarfile_warned", False):   # one warning per process, never per render
                     _archive_listing._rarfile_warned = True
                     log.warning("rar preview unavailable - rarfile missing from interpreter; pip install rarfile (dev) or add collect_all('rarfile') to tiltboard.spec before exe rebuild")
-                return ("rarfile not installed on this board", False)
+                try:   # rc4 chain hop - libarchive lists rar natively when rarfile is absent
+                    entries = _libarchive_entries(real)
+                except Exception as e:
+                    log.warning("rar listing via libarchive failed for %s - %r", name, e)
+                    return ("unreadable or protected rar - download below", False)
+                if entries is None:   # neither reader on this board at all
+                    return ("no rar reader on this board", False)
             except Exception as e:                 # corrupt container / password-protected archive etc.
                 log.warning("rar listing failed for %s - %r", name, e)   # full detail to server console; card stays short
                 return ("unreadable or protected rar - download below", False)
+        elif name.lower().endswith((".cab", ".iso")):   # rc4 - no python stdlib covers these; libarchive direct
+            try:
+                entries = _libarchive_entries(real)   # helper warns once to console when a half of the backend is absent
+            except Exception as e:                    # corrupt cab/iso etc. - full detail to server console, card stays short
+                log.warning("cab/iso listing failed for %s - %r", name, e)
+                return ("unreadable " + name.rsplit(".", 1)[-1] + " - download below", False)
+            if entries is None:                       # board genuinely has no reader for this container family
+                return (name.rsplit(".", 1)[-1].capitalize() + " preview unavailable on this board", False)
+        elif name.lower().endswith(".msi"):           # MSI = OLE compound database; stdlib _msi only - zero deps on Windows builds
+            try:
+                import warnings as _warnings
+                with _warnings.catch_warnings():      # msilib is slated for removal in 3.13 - silence the one-shot DeprecationWarning
+                    _warnings.simplefilter("ignore")
+                    import msilib                     # pulls the raw _msi C extension via `from _msi import *`
+            except ImportError:                       # no _msi on non-Windows interpreter builds
+                if not getattr(_archive_listing, "_msilib_warned", False):
+                    _archive_listing._msilib_warned = True
+                    log.warning("msi preview unavailable - stdlib msilib/_msi absent from this python build (Windows-only C extension)")
+                return ("no msi reader on this board", False)
+            try:
+                db = msilib.OpenDatabase(real, False)  # OpenDatabase(path, persist); persist=False lists an existing msi
+
+                def _rows(sql):
+                    v = db.OpenView(sql)
+                    v.Execute(msilib.CreateRecord(0))   # unbound statements still take a zero-field record
+                    out = []
+                    r = v.Fetch()
+                    while r is not None:
+                        n = r.GetFieldCount()           # Records are positional - no column names, schema.py gives the order
+                        row = []
+                        for i in range(n):
+                            s = r.GetString(i + 1) or ""
+                            row.append(int(s) if s.isdigit() else s)
+                        out.append(row)
+                        r = v.Fetch()
+                    return out
+                dmap = {}    # dir id -> (parent id, long path segment); DefaultDir uses SHORT~1|Long encoding
+                for row in _rows("SELECT * FROM Directory"):
+                    if len(row) >= 3 and isinstance(row[0], str):
+                        seg = (row[2] or "").split("|")[-1]
+                        dmap[row[0]] = ((row[1] or ""), seg)
+                cdir = {}    # component id -> dir id via Component.Directory_ (schema.py position 3)
+                for row in _rows("SELECT * FROM Component"):
+                    if len(row) >= 3 and isinstance(row[0], str):
+                        cdir[row[0]] = row[2] or ""
+
+                def _dirpath(comp_id):
+                    d, seen = cdir.get(comp_id), set()
+                    parts = []
+                    while d and d in dmap and d not in seen:   # stops at null/self parent (install root)
+                        seen.add(d)
+                        par, seg = dmap[d]
+                        if seg and seg.lower() != "sourcedir":  # TARGETDIR's own name is a property placeholder, not a path part
+                            parts.append(seg)
+                        d = par
+                    return "/".join(reversed(parts))
+                for row in _rows("SELECT * FROM File"):
+                    if len(row) >= 4 and isinstance(row[0], str):
+                        fname = (row[2] or "").split("|")[-1]
+                        size = row[3] if isinstance(row[3], int) else 0
+                        rel = _dirpath(row[1])
+                        entries.append(((rel + "/" + fname) if rel else fname, False, size))
+                db.Close()
+            except Exception as e:   # malformed msi, missing tables etc. - console gets full detail, card stays short
+                log.warning("msi listing failed for %s - %r", name, e)
+                return ("unreadable msi - download below", False)
         elif name.lower().endswith(".zip") or (_is_archive_name(name)
                                                and not name.lower().endswith((".tar", ".tgz", ".gz"))):
             # plain .zip - a split volume (.001) also arrives here when its zip part is first
@@ -3196,7 +3308,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b"Not found")
                 return
             # v2.5: ?list=1 asks for the in-card preview of an archive - a generated text/plain listing, never raw bytes (plain download stays unchanged).
-            # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z/.rar) OR _is_archive_name() - the name check still catches
+            # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z/.rar/.cab/.iso/.msi) OR _is_archive_name() - the name check still catches
             # split-volume parts like .zip.001 whose bare extension is not in the map, so both classifications stay in sync.
             if ((PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "archive" or _is_archive_name(name))
                     and parse_qs(parsed.query).get("list") == ["1"]):  # v2.5: containers + volumes (+ .7z/.rar via PREVIEW_TYPES)

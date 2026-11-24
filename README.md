@@ -77,6 +77,10 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 | RTF               | canvas rendering via rtfjs                                        |
 | WMF               | server-side rasterized to PNG (PowerShell GDI+), then shown       |
 | `.ico` / `.exe`   | first embedded icon, centered at native size                      |
+| `.zip` / `.tar`    | file tree as `├─`/`└─` rows (max 20), stdlib zipfile/tarfile     |
+| `.7z` / `.rar`     | entry listing via lazy py7zr/rarfile import, DLL fallback        |
+| `.cab` / `.iso`    | entry tree via pinned `_libs/` libarchive DLL (ctypes)           |
+| Installer `.msi`   | component/file rows from stdlib `_msi`, zero new wheels          |
 
 Preview parsers are tiny local libraries served from the `libs/` folder next to app.py — no external requests ever leave your network.
 
