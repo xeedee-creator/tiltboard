@@ -295,8 +295,10 @@ def _archive_listing(real: str, name: str):
 
     Returns (text, ok). A tar opened with r:* covers .tar and .tgz; a bare .gz that is not a
     tarball is treated as one gzip-wrapped file."""
-    FOLDER = "\U0001F4C1  "
-    PAGE = "\U0001F4C4   "
+    # v2.6RC1: exactly ONE trailing space per glyph - tree lines, split-volume siblings and the bare-.gz line
+    # all concatenate these straight onto filenames; wider padding used to show up as double/triple gaps
+    FOLDER = "\U0001F4C1 "
+    PAGE = "\U0001F4C4 "
     MAX_LINES = 19                    # entry-line cap; the ellipsis tail line makes exactly 20 - same budget as text previews
     try:
         # plain .zip; digit parts (.002) AND WinZip-style zNN parts also arrive here when their
@@ -522,8 +524,11 @@ def load_config() -> dict:
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             raw = json.load(f)
-    except (OSError, ValueError):  # unreadable or malformed config -> defaults
+    except OSError:  # unreadable config -> defaults
         log.warning("could not read config.json; using built-in defaults")
+        raw = {}
+    except ValueError as e:  # v2.6RC1: a syntax error in his own file silently disabled EVERY other param - show the exact spot
+        log.warning("config.json is not valid JSON (%s); using built-in defaults", e)
         raw = {}
     host = str(raw.get("host", "")).strip() or "0.0.0.0"
     try:
@@ -583,10 +588,35 @@ def load_config() -> dict:
     pass_ro = str(raw.get("pass_read_only", "") or "").strip()
     if pass_ro and not pass_full:
         log.warning("'pass_read_only' without 'pass_full_access' is ignored - the board stays open")  # user rule: RO alone does nothing
+    # v2.6RC1: cosmetic switches - absent key (or anything but clean 0/1) keeps today's behaviour, loudly so;
+    # "rotation" is named after the user-facing effect (cards rotated at an angle), not the CSS variable it gates
+    rotation = raw.get("rotation", 1)
+    if isinstance(rotation, str):                            # tolerate "1"/"0" written as strings (slow_upload pattern)
+        try: rotation = int(rotation.strip())
+        except ValueError: rotation = None
+    file_preview = raw.get("file_preview", 1)
+    if isinstance(file_preview, str):
+        try: file_preview = int(file_preview.strip())
+        except ValueError: file_preview = None
+    for _name, value in (("rotation", rotation), ("file_preview", file_preview)):   # v2.6RC1: junk or out-of-range -> default on, console note only
+        if value not in (0, 1):
+            log.warning(f"invalid '{_name}' in config.json; using 1")
+    rotation = 1 if rotation not in (0, 1) else rotation
+    file_preview = 1 if file_preview not in (0, 1) else file_preview
+    pass_sup = str(raw.get("pass_supervisor", "") or "").strip()   # v2.6RC1: supervisor delete key
+    if pass_sup and not pass_full:
+        # v2.6RC1: a supervisor-only board stays OPEN - anonymous acts as full, /delete still needs the key
+        log.warning("'pass_supervisor' without 'pass_full_access' - the board stays open; anonymous posts/moves but only the supervisor can delete")
+    if pass_sup and pass_sup == pass_full:
+        log.warning("'pass_supervisor' identical to 'pass_full_access' - supervisor role wins for that password")
     return {"host": host, "port": port, "data_folder": data_folder,
             "rows": rows, "columns": columns, "style": style, "slow_upload": low,
             "server_1_sync": server_1, "server_2_sync": server_2, "sync_token": token,
-            "pass_full_access": pass_full, "pass_read_only": pass_ro}
+            "pass_full_access": pass_full, "pass_read_only": pass_ro,
+            # v2.6RC1: absent keys default to today's behaviour - rotation on, previews on, no supervisor
+            "rotation": rotation,
+            "file_preview": file_preview,
+            "pass_supervisor": pass_sup}
 
 
 def _bundled_config() -> str | None:
@@ -625,7 +655,9 @@ def ensure_default_config() -> None:
                            "style": "classic", "slow_upload": 0,
                            "debug": 0,
                            # v2.1.0: optional password auth - empty values keep the board fully open
-                           "pass_full_access": "", "pass_read_only": ""}
+                           "pass_full_access": "", "pass_read_only": "",
+                           # v2.6RC1: rotation/file_preview 1 = today's behaviour; pass_supervisor empty = no supervisor role
+                           "rotation": 1, "file_preview": 1, "pass_supervisor": ""}
                 json.dump(payload, f, indent=2)
             else:
                 f.write(text)
@@ -653,16 +685,22 @@ PAGE_SIZE = ROWS * COLUMNS  # default page size; visitors may override via cooki
 _chat_lock = threading.Lock()
 SYNC_REMOTE = CONFIG["server_1_sync"]   # "" -> pure single-server mode, zero overhead
 SYNC_TOKEN = CONFIG["sync_token"]       # both servers must hold the same string
+# v2.6RC1: config switches that gate rendering (defaults above keep today's behaviour when keys are missing)
+ROTATION_OFF = CONFIG["rotation"] == 0            # "rotation": 0 -> every card renders at 0deg; --tilt CSS animations untouched
+FILE_PREVIEW = CONFIG["file_preview"] != 0        # "file_preview": 0 -> cards keep the download link only (pre-v2.4)
 AUTH_FULL = CONFIG["pass_full_access"]  # v2.1.0: password granting full access (post/delete/rate/download/read)
 AUTH_RO = CONFIG["pass_read_only"]      # different non-empty value -> read-only role; identical to AUTH_FULL -> grants full
-AUTH_ENABLED = bool(AUTH_FULL)          # empty full-password means no auth at all, whatever pass_read_only holds
+# v2.6RC1: pass_supervisor set -> a third role exists and /delete is locked to it alone;
+# it also turns the board into a closed one even without pass_full_access.
+AUTH_SUPER = CONFIG["pass_supervisor"]
+AUTH_ENABLED = bool(AUTH_FULL or AUTH_SUPER)      # empty full-AND-supervisor password means no auth at all
 # v2.1.6: full password set but no read-only one -> cookie-less visitors browse in read-only mode
 # (board, downloads and ratings stay open; composer/delete hidden); the settings Login button is
 # the way to enter pass_full_access and upgrade to a full session
 AUTH_GUEST_RO = bool(AUTH_FULL) and not AUTH_RO
-# Secret is derived from the two password strings themselves - no third key to manage, no DB.
-# Changing either configured password invalidates every cookie issued before (by design).
-_AUTH_SECRET = hashlib.sha256((AUTH_FULL + "|" + AUTH_RO).encode("utf-8")).digest() if AUTH_ENABLED else b""
+# Secret is derived from the three password strings themselves - no third key to manage, no DB.
+# Changing ANY configured password invalidates every cookie issued before (by design).
+_AUTH_SECRET = hashlib.sha256((AUTH_FULL + "|" + AUTH_RO + "|" + AUTH_SUPER).encode("utf-8")).digest() if AUTH_ENABLED else b""
 _LOGIN_FAILS: dict[str, list[float]] = {}   # v2.1.0: per-IP failed-login timestamps (cheap brute-force cooldown)
 
 
@@ -672,19 +710,23 @@ def _auth_sign(role: str) -> str:
 
 
 def _auth_role(cookie_header: str) -> str | None:
-    """'full'/'ro' when a verifying tb_auth cookie is present, else None. Open board = always full."""
+    """'full'/'ro' ('sup' only while pass_supervisor is configured) when a verifying tb_auth cookie
+    is present, else None. Open board = always full."""
     if not AUTH_ENABLED:
         return "full"
+    roles = ("full", "ro") + (("sup",) if AUTH_SUPER else ())  # v2.6RC1: stale sup cookies die with the config key
     for part in (cookie_header or "").split(";"):
         key, sep, value = part.strip().partition("=")
         if key == "tb_auth":
             role, dot, sig = value.partition(".")
-            if dot and role in ("full", "ro") and hmac.compare_digest(sig, _auth_sign(role)):
+            if dot and role in roles and hmac.compare_digest(sig, _auth_sign(role)):
                 return role
     # v2.1.6: no valid tb_auth cookie - a board configured without its own read-only key lets the
     # visitor straight in as 'ro' instead of the login dialog (guest mode; upgrade via Login button).
     # A distinct pass_read_only keeps today's behaviour: anonymous visitors still get the overlay.
-    return "ro" if AUTH_GUEST_RO else None
+    # v2.6RC1: a supervisor-only board must NOT lock anonymous out - they act as full and only lose
+    # /delete (do_POST gate + TB_NODL); 'full' is returned, not None. Only fa+ro both set locks them out.
+    return "full" if not AUTH_FULL else ("ro" if AUTH_GUEST_RO else None)
 
 
 def _login_ok(password: str) -> str | None:
@@ -692,6 +734,9 @@ def _login_ok(password: str) -> str | None:
     Constant-time compares only - no early exit on mismatch."""
     if not AUTH_ENABLED or not password:
         return "full" if not AUTH_ENABLED else None
+    # v2.6RC1: supervisor key first - it implies full everywhere and additionally unlocks /delete
+    if AUTH_SUPER and hmac.compare_digest(password, AUTH_SUPER):
+        return "sup"
     if hmac.compare_digest(password, AUTH_FULL):
         return "full"
     if AUTH_RO and hmac.compare_digest(password, AUTH_RO):
@@ -803,7 +848,9 @@ def split_line(line: str) -> tuple[str, str | None]:
 def _new_post(text: str, attach: dict | None = None) -> dict:
     post = {
         "text": text,
-        "tilt": round(random.uniform(-7, 7), 2),
+        # v2.6RC1: tilt is runtime-only (re-rolled on every boot anyway), so "rotation": 0 just stops the roll -
+        # stored history and all --tilt CSS animations stay untouched
+        "tilt": 0 if ROTATION_OFF else round(random.uniform(-7, 7), 2),
         "color": random.randrange(NUM_COLORS),
     }
     if attach:
@@ -957,7 +1004,12 @@ def describe_attach(local_path: str | None) -> dict | None:
         return None
     name = os.path.basename(real)
     ext = os.path.splitext(name)[1].lower()
-    ptype = PREVIEW_TYPES.get(ext) or ("archive" if _is_archive_name(name) else None)  # v2.5: split volumes too
+    if FILE_PREVIEW:
+        # v2.3.0+ in-card preview type; v2.6RC1: "file_preview": 0 skips the lookup entirely so cards
+        # fall back to the plain download link exactly like pre-v2.4 (images keep their <img>, they never had this key)
+        ptype = PREVIEW_TYPES.get(ext) or ("archive" if _is_archive_name(name) else None)  # v2.5: split volumes too
+    else:
+        ptype = None
     return {"url": "/files/" + quote(name), "name": name,
             "is_image": ext in IMAGE_EXTS, "preview": ptype}
 
@@ -1243,7 +1295,9 @@ window.DEFAULT_ROWS = __DEFAULT_ROWS__;
 window.DEFAULT_COLUMNS = __DEFAULT_COLUMNS__;
 window.SLOW_UPLOAD = __SLOW_UPLOAD__;
 window.TB_RO = __RO_ROLE__;  // v2.1.0: read-only visitor - composer and delete crosses vanish
-if (window.TB_RO) { document.querySelectorAll(".composer, .del").forEach(function (el) { el.style.display = "none"; }); };</script>
+window.TB_NODL = __NO_DEL__;  // v2.6RC1: supervisor mode - the delete cross is sup-session only (composer stays)
+if (window.TB_RO) { document.querySelectorAll(".composer, .del").forEach(function (el) { el.style.display = "none"; }); }
+else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (el) { el.style.display = "none"; }); }</script>
 <script>
 // Settings live in a browser cookie - the server never sees them.
 (function () {
@@ -3222,6 +3276,7 @@ class Handler(BaseHTTPRequestHandler):
             # role_now was computed at the top of this branch; locked visitors see only the overlay.
             page = page.replace("__AUTH_MODE__", "true" if locked else "false")
             page = page.replace("__RO_ROLE__", str(role_now == "ro").lower())  # v2.1.0: hide composer + delete crosses
+            page = page.replace("__NO_DEL__", str(bool(AUTH_SUPER) and role_now != "sup").lower())  # v2.6RC1: bool() first - empty pass_supervisor must emit false, not an empty string
             page = page.replace("__AUTH_ENABLED__", "true" if AUTH_ENABLED else "false")  # v2.1.x: Login button visibility
             body = page.encode("utf-8")
             # v1.18.1: no-store - the grid (rows/cols) and all settings logic live in this
@@ -3645,6 +3700,14 @@ class Handler(BaseHTTPRequestHandler):
             # v2.1.0: read-only may only rate - post/delete/upload get a distinct body the client
             # turns into locked UI instead of an error toast (the composer is hidden for RO anyway)
             self._send(403, json.dumps({"ok": False, "error": "read_only"}).encode("utf-8"),
+                       {"Content-Type": "application/json", "Cache-Control": "no-store"})
+            return
+        # v2.6RC1: supervisor mode - full-access sessions keep posting/rating/reordering but lose /delete;
+        # only the sup role passes (open boards without pass_supervisor are untouched by this line).
+        # Note for sync setups: a peer forwarded with X-Tiltboard-Pass arrives as 'full' and so cannot
+        # delete on a supervisor-mode passive board either - the .del flag hides it client-side anyway.
+        if AUTH_SUPER and parsed.path == "/delete" and role != "sup":
+            self._send(403, json.dumps({"ok": False, "error": "supervisor_only"}).encode("utf-8"),
                        {"Content-Type": "application/json", "Cache-Control": "no-store"})
             return
         if parsed.path == "/delete":    # v1.5.4: remove one tilt + its source file
