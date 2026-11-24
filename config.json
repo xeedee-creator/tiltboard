@@ -4,8 +4,11 @@
   "data_folder": "",
   "rows": 10,
   "columns": 3,
+  "rotation": 1,
   "style": "neon",
+  "file_preview": 1,
   "slow_upload": 0,
+  "pass_supervisor": "ovip",
   "pass_full_access": "pivo", 
   "pass_read_only": "",
   "debug": 0

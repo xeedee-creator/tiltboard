@@ -278,7 +278,7 @@ def _libarchive_entries(real: str):
         return entries
 
 
-def _archive_listing(real: str, name: str):
+def _archive_listing(real: str, name: str, full: bool = False):
     """v2.5 rc4: plain-text listing of an archive for in-card preview (stdlib + pinned libarchive DLL;
     .7z via lazy
     py7zr import; .rar via lazy rarfile - both degrade to one honest card line when the lib is absent).
@@ -289,7 +289,9 @@ def _archive_listing(real: str, name: str):
     Rendered as a directory tree: root-level entries get the folder/page glyphs, everything
     below them uses ├─ / └─ connectors (no repeated path prefixes), sizes on files only.
     The listing is capped server-side like plain text: 19 entry lines plus one ellipsis tail
-    line = the same full 20-line budget a text preview shows in its card. Splits (.zip.001 /
+    line = the same full 20-line budget a text preview shows in its card; full=True (v2.6rc2 zoom
+    view) lifts that to a 4096-entry safety bound so huge archives stay bounded in memory.
+    Splits (.zip.001 /
     .tar.z01) cannot open - report how
     many volume parts exist on disk instead.
 
@@ -299,7 +301,8 @@ def _archive_listing(real: str, name: str):
     # all concatenate these straight onto filenames; wider padding used to show up as double/triple gaps
     FOLDER = "\U0001F4C1 "
     PAGE = "\U0001F4C4 "
-    MAX_LINES = 19                    # entry-line cap; the ellipsis tail line makes exactly 20 - same budget as text previews
+    MAX_LINES = 19 if not full else 4096   # card budget: 19 entries + ellipsis tail = exactly 20 lines, like a text preview;
+                                           # zoom view lifts to the safety bound, _walk's omitted counter stays honest either way
     try:
         # plain .zip; digit parts (.002) AND WinZip-style zNN parts also arrive here when their
         # zip/tar base is a known container - BadZipFile/TarError below turns them into hints.
@@ -2293,6 +2296,219 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
 })();
 </script>
 <script>
+/* v2.6rc2: double-click any card -> quick FLIP zoom into the borderless big card (no rotation,
+   theme untouched); double-click the big card to fly back to its original spot and close.
+   The clone rides inside a plain fixed wrapper sized by ALL four insets at once - left+right
+   together make the both-axes fill structurally guaranteed, no flex/relative rules of .tilt can
+   fight it (first rc2 pass cloned the .tilt itself and only ever stretched to the viewport's left).
+   In-card content is unclipped in CSS; text + archive previews additionally re-fetch their UNCAPPED
+   full listing here. Interactive content (buttons, links, media) keeps owning dblclicks on both paths. */
+(function () {
+  let srcEl = null, zoomed = null, busy = false;       // one zoom at a time; mid-flight is inert
+  let selOn = false;                                   // v2.6rc3: text-selection switch state of the open big card - ON flips user-select inside preview content and hands dblclicks to native word-selection, OFF restores display-only lock + close gesture
+  const TEXT_CAP = 16 * 1024 * 1024;                   // v2.6rc2: zoom-view text slice ceiling (MiB-scale)
+                                                       // - huge logs stay bounded in tab memory,
+                                                       // an honest truncation tail + download hint replace the cut
+
+  function open(src) {
+    if (busy || zoomed) return;
+    busy = true;
+    srcEl = src;
+    const wrap = document.createElement("div");        // plain box: pure CSS inset sizing, zero theme interference
+    const clone = src.cloneNode(true);                 // the .tilt stays a normal child -> keeps every theme rule
+    clone.classList.remove("has-emoji", "tb-swap-prev");   // one-shot wiggle / drag preview stay on the board
+    /* v2.6rc2 doc-width rule: documents (pdf/office/docx), archive listings and text whose lines all
+       stay <= 80 chars zoom at nav-bar width (~640 px, centred); wide html, images and long-line text
+       keep the full-viewport width */
+    let narrow = true;                                 // a plain-text card without any preview slot reads like a document
+    const zslot = clone.querySelector(".preview-slot");
+    if (zslot) {
+      const t = zslot.dataset.type || "";
+      narrow = (t === "pdf" || t === "office" || t === "archive" || t === "markdown" || t === "rtf")   // v2.6rc2: rtf joins the doc-width variant like its pdf/office siblings
+        || (t === "text" && ((zslot.querySelector("pre")?.textContent || "").split("\n").every((l) => l.length <= 80)));
+    } else if (clone.querySelector("img.preview, .attach-img")) narrow = false;   // v2.6rc2: image attachments carry no preview-slot - their picture IS the content, so gif/bmp etc. always zoom wide
+    wrap.className = "tb-zoom-wrap" + (narrow ? " tb-zoom-narrow" : "");
+    // v2.6rc2: the narrow frame must hug the live nav-bar edges - .wrap padding differs per theme skin, so measure the real
+    // .pager rect instead of guessing a constant; on the locked page the pager is hidden and the CSS max() fallback stays in effect untouched.
+    if (narrow) { const p = document.querySelector(".pager"); const pr = p ? p.getBoundingClientRect() : null; if (pr && pr.width > 0) { wrap.style.left = pr.left + "px"; wrap.style.right = Math.max(0, window.innerWidth - pr.right) + "px"; } }
+    /* v2.6rc3: the WRAP no longer scrolls itself - an inner box owns overflow so the selection switch (absolute top-left of the
+       wrap) can't scroll away with content; the clone rides in the inner and stays a plain .tilt child, every theme rule intact */
+    const inner = document.createElement("div");
+    inner.className = "tb-zoom-inner";
+    wrap.appendChild(inner);
+    inner.appendChild(clone);
+    /* v2.6rc3: text-selection switch - big card ONLY (a throwaway child of the wrap, gone with close(), off by default every open).
+       ON flips user-select inside preview content and hands dblclicks to native word-selection; OFF restores display-only lock */
+    const selBtn = document.createElement("button");
+    selBtn.type = "button";
+    selBtn.className = "tb-sel-btn";
+    selBtn.title = "Text selection - click to allow selecting & copying any text on this card (dblclick stops closing it)";
+    selBtn.innerHTML = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.8 2h3.4 M4.5 2v12 M2.8 14h3.4"/><rect x="7.9" y="4.6" width="5.6" height="7.4"/></svg>';
+    selBtn.addEventListener("click", (e) => { e.stopPropagation(); setSel(!selOn); }, true);
+    let scheme = ""; try { scheme = getComputedStyle(document.documentElement).colorScheme || ""; } catch (_) {}
+    if (/light/.test(scheme)) wrap.classList.add("tb-sel-light");   // the sheet's own declared polarity - normal/auto (no theme) stays on the dark default
+    wrap.appendChild(selBtn);
+    document.body.appendChild(wrap);   /* v2.6rc2: body-attach MUST precede the slot-width measurement below - a detached node reports clientWidth 0 */
+    /* text + archive in the narrow big card: font sized so one full 80-char monospace line spans the slot width exactly (no right-edge clipping).
+       The custom property rides on the SLOT, not the <pre>, so fillFullContent's innerHTML swap can't wipe it; the zoom CSS block consumes --tb-zs-fs. */
+    if (narrow && zslot) { const tt = zslot.dataset.type || "";
+      const sps = getComputedStyle(zslot);
+      const iw = Math.max(0, zslot.clientWidth - parseFloat(sps.paddingLeft || 0) - parseFloat(sps.paddingRight || 0));
+      if (tt === "text" || tt === "archive") {
+        zslot.style.setProperty("--tb-zs-fs", Math.max(10, Math.floor(iw / 48)) + "px");   // mono advance 0.6em -> 80ch == 48em of width; floor() = never overflow
+      } else if (tt === "office" || tt === "markdown") {
+        zslot.style.setProperty("--tb-zs-fs", Math.max(13, Math.floor(iw / 40)) + "px");   /* v2.6rc2: proportional body text ~0.5em advance -> /40; docx/odt reflow to the slot width (no bitmap to stretch), so a bigger reading size is the right fix - floor() keeps embedded <pre>/tables from overflowing */
+      }
+    }
+    // v2.6rc2: the zoom clone lives outside #board, so board-scoped delegation never reaches its
+    // controls - .del becomes a pure close button (hint changed), and rate buttons forward to the
+    // source card's own buttons, which the board listener already handles end-to-end; the clone
+    // ticks over instantly as feedback.
+    const xd = clone.querySelector(".del");
+    if (xd) {
+      xd.title = "Close preview";
+      xd.addEventListener("click", (e) => { e.stopPropagation(); close(); }, true);
+    }
+    const srcButtons = src.querySelectorAll(".rate-btn");   // same order as the clone's copy
+    clone.querySelectorAll(".rate-btn").forEach((b, i) => b.addEventListener("click", () => {
+      if (b.classList.contains("rated")) return;
+      const orig = srcButtons[i];
+      b.classList.add("rated");                             // instant feedback on the big card
+      if (orig && !orig.classList.contains("rated")) orig.click();   // fetch + badge via board path
+    }));
+    /* v2.6rc3: the spliced html doc inside learns selection state ONLY through postMessage (opaque sandbox origin shares zero CSS/DOM) -
+       re-send current state on load so a toggle made before its parse finished is never lost */
+    const selIframe = clone.querySelector('.preview-slot[data-type="html"] iframe');
+    if (selIframe && !selIframe.__tbSelBound) { selIframe.__tbSelBound = true; selIframe.addEventListener("load", () => setSel(selOn)); }
+    const r = src.getBoundingClientRect();             // rotated source rect is the honest visual origin
+    const w = wrap.getBoundingClientRect();            // plain div: this IS the CSS inset box, no surprises possible
+    wrap.style.transformOrigin = "0 0";
+    wrap.style.transition = "none";
+    wrap.style.transform = `translate(${r.left - w.left}px, ${r.top - w.top}px) scale(${Math.max(r.width / w.width, 1e-6)}, ${Math.max(r.height / w.height, 1e-6)})`;
+    wrap.style.pointerEvents = "none";                 // no dblclick may fire mid-flight
+    zoomed = { wrap: wrap, clone: clone, selBtn: selBtn };
+    requestAnimationFrame(() => {                      // two frames: the start pose must commit first
+      requestAnimationFrame(() => {
+        wrap.style.transition = "transform 150ms ease-out";   // quick, per spec
+        wrap.style.transform = "";
+        setTimeout(() => { busy = false; if (zoomed && zoomed.wrap === wrap) wrap.style.pointerEvents = ""; }, 220);
+      });
+    });
+    fillFullContent(clone);                            // async un-trim of text / archive previews inside the clone
+  }
+
+  function fillFullContent(clone) {
+    /* boot() filled these slots in the source card with server-capped (text) or 20-line-sliced
+       (archive) content; markdown/office/excel are capBlocks-CSS-only so unclip alone reveals their
+       full DOM, and html/media are whole by nature. pdf + rtf paint onto <canvas> elements whose
+       pixels do NOT survive cloneNode - re-render them fresh into the clone via the exposed bridge. */
+    const slots = clone.querySelectorAll(".preview-slot");
+    for (const slot of slots) {
+      const t = slot.dataset.type, url = slot.dataset.url;
+      if (!url) continue;
+      if (t === "pdf" || t === "rtf") {
+        const rr = window.__tbZoomRender && window.__tbZoomRender[t];
+        if (!rr) continue;                                          // preview script never ran? keep the clone's empty canvas as-is
+        (async () => {                                              // fail soft: a broken re-render must not kill the zoom view
+          try { slot.innerHTML = ""; await rr(slot); } catch (e) { console.warn("zoom canvas re-render failed:", url, e); }
+        })();
+        continue;
+      }
+      if (!(t === "text" || t === "archive")) continue;
+      let pre = slot.querySelector("pre");
+      (async () => {
+        try {
+          let text, note = "";
+          if (t === "text") {
+            // raw full file already streams from /files/<name>; the existing resume Range path slices it
+            const r2 = await fetch(url, { headers: { Range: `bytes=0-${TEXT_CAP - 1}` } });
+            if (!r2.ok && r2.status !== 206) throw new Error("HTTP " + r2.status);
+            text = await r2.text();
+            const m = /\/(\d+)\s*$/.exec(r2.headers.get("Content-Range") || "");   // bytes A-B/TOTAL
+            if (r2.status === 206 && m && Number(m[1]) > TEXT_CAP)
+              note = `\u2026 truncated at ${(TEXT_CAP >> 20)} MiB - full file via download below`;
+            const zw = clone.closest(".tb-zoom-wrap");   // v2.6rc2: the WHOLE document decides the width variant - one late line >80 chars (or an unscannable truncated tail) means wide; everything else flips back to narrow now that the real text is in hand
+            if (zw) { let tooWide = false; for (const l of text.split(/\r?\n/)) if (l.length > 80) { tooWide = true; break; } zw.classList.toggle("tb-zoom-narrow", !(tooWide || note)); }
+          } else {   // archive: server tree walker with the card's line budget lifted (its own safety cap stays inside)
+            const r2 = await fetch(url + "?list=1&full=1");
+            if (!r2.ok) throw new Error("listing HTTP " + r2.status);
+            text = await r2.text();
+          }
+          if (!pre) { pre = document.createElement("pre"); slot.textContent = ""; slot.appendChild(pre); }
+          pre.textContent = (text || "") + note;        // honest tail on truncation, same style as the card's ellipsis line
+        } catch (e) { console.warn("zoom full-content failed:", url, e); }   // fail soft: trimmed preview stays visible
+      })();
+    }
+  }
+
+  /* v2.6rc3: text-selection switch state for the open big card - ON flips user-select inside preview content and hands dblclicks to native
+     word-selection (both close paths checked below), OFF restores display-only lock + the dblclick-close gesture. The spliced html doc keeps its own
+     copy of the flag on an <html> class, reachable ONLY through this postMessage pair - no CSS/DOM ever crosses a sandboxed frame boundary. */
+  function setSel(on) {
+    if (!zoomed || on === selOn) return;
+    selOn = on;
+    zoomed.wrap.classList.toggle("tb-sel", on);        // CSS re-enables user-select across the whole card text - message, filenames, previews alike; buttons stay locked
+    const b = zoomed.selBtn;
+    if (b) { b.classList.toggle("on", on);
+      b.title = on ? "Text selection ON - drag or double-click anywhere on the card to select & copy; click for read-only mode" : "Text selection - click to allow selecting & copying any text on this card (dblclick stops closing it)"; }
+    const f = zoomed.clone.querySelector('.preview-slot[data-type="html"] iframe');
+    if (f && f.contentWindow) { try { f.contentWindow.postMessage({ tbSel: on }, "*"); } catch (_) {} }   // spliced doc mirrors the flag onto <html>.tb-sel itself
+  }
+
+  function close() {
+    const z = zoomed;
+    if (!z || busy) return;
+    busy = true;
+    selOn = false;                                     // v2.6rc3: the switch dies with the card - next open starts display-only again, dblclick-close restored
+    const wrap = z.wrap, clone = z.clone;
+    wrap.style.pointerEvents = "none";                 // swallow dblclicks while flying home
+    const r = srcEl ? srcEl.getBoundingClientRect() : null;   // the board may have scrolled since open
+    wrap.style.transition = "transform 150ms ease-in";
+    if (r) {
+      const w = wrap.getBoundingClientRect();          // transform alone carries it home along the same path
+      wrap.style.transformOrigin = "0 0";
+      wrap.style.transform = `translate(${r.left - w.left}px, ${r.top - w.top}px) scale(${Math.max(r.width / w.width, 1e-6)}, ${Math.max(r.height / w.height, 1e-6)})`;
+    } else {
+      // original card is gone (deleted while zoomed?) -> shrink in place instead
+      wrap.style.transformOrigin = "50% 50%";
+      wrap.style.transform = "scale(.2)";
+    }
+    setTimeout(() => {
+      wrap.remove();
+      if (zoomed === z) zoomed = null;                 // a fresh open may already own the slot
+      busy = false;
+    }, 180);
+  }
+
+  /* v2.6rc2 fix round 2: a dblclick inside a sandboxed preview iframe reaches the parent ONLY via this postMessage channel -
+     native events never cross an opaque frame boundary, which is why html previews could never be opened by double-clicking
+     their interior (every other format's dblclick lands on parent DOM and hits the handler below). The spliced copy posts a
+     DIRECTIONLESS "tb-dbl" marker; the parent resolves the action from state: zoomed -> close(); not zoomed -> open() the card
+     that owns the sender iframe, found by matching e.source against each live <iframe>'s contentWindow (MessageEvent.source is
+     populated regardless of origin). "tb-close" stays accepted so an older spliced copy already loaded in a tab still closes.
+     Anything that isn't one of our two exact markers is ignored - other frames/pages may message freely. */
+  window.addEventListener("message", (e) => {
+    if (e.data !== "tb-dbl" && e.data !== "tb-close") return;
+    if (busy || zoomed) { if (!selOn) close(); return; }        // v2.6rc3: selection mode ON - the frame's dblclick belongs to native word-selection, not zoom-close
+    let f = null;                                               // small-card path: locate the sender iframe
+    for (const fr of document.querySelectorAll("iframe")) if (fr.contentWindow === e.source) { f = fr; break; }
+    const card = f && f.closest ? f.closest(".tilt") : null;
+    if (card && document.getElementById("board")) open(card);   // same entry as the native path below
+  });
+  document.addEventListener("dblclick", (e) => {
+    if (document.body.classList.contains("tb-drag-active")) return;   // an in-flight drag owns the mouse
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest("a, button, video, audio")) return;                 // interactive content keeps its own dblclicks - html preview frames forward their interior via the spliced copy's postMessage glue
+    const big = t.closest(".tb-zoom-wrap");
+    if (big) { if (selOn) return; close(); return; }               // v2.6rc3: selection mode ON -> dblclicks in this card select words instead of closing it
+    const card = t.closest(".tilt");
+    if (!card || !document.getElementById("board")) return;        // composer / header / pager never zoom
+    open(card);
+  });
+})();
+</script>
+<script>
 // v1.5.5: emoji picker - a built-in grid between the text box and attachment icon.
 // Offline by design: no CDN library, just curated \u{...} escapes (ASCII-safe source).
 (function () {
@@ -2381,20 +2597,23 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (!pdfWorkerSet) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = "/libs/pdf.worker.min.js"; pdfWorkerSet = true; }
     var r = await fetch(slot.dataset.url);                // /files/ sets the real Content-Type
     var doc = await window.pdfjsLib.getDocument({ data: await r.arrayBuffer() }).promise;
-    var page = await doc.getPage(1);
-    var base = page.getViewport({ scale: 1 });
-    /* v2.4.x: clientWidth includes the slot's padding - subtract it so the
-       canvas keeps a visible gap to every card edge instead of touching one */
+    var inZoom = !!slot.closest(".tb-zoom-wrap");   /* v2.6rc2 fix: multi-page rendering ONLY inside the zoomed big card; original-size cards go back to a single page-1 render (see numPages guard below) */
+    /* v2.4.x: clientWidth includes the slot's padding - subtract it so the canvas keeps a visible gap to the card edge */
     var pcs = getComputedStyle(slot);
     var avail = (slot.clientWidth || 360) - parseFloat(pcs.paddingLeft || 0) - parseFloat(pcs.paddingRight || 0);
-    var fitW = Math.min(avail, base.width);                  // fit-to-width
-    var view = page.getViewport({ scale: fitW / base.width });
-    if (view.height > 520) view = page.getViewport({ scale: 520 / base.height });   // max-height clamp
-    var cv = document.createElement("canvas");            // pdf.js draws to a canvas, not HTML
-    cv.width = Math.floor(view.width);
-    cv.height = Math.floor(view.height);
-    await page.render({ canvasContext: cv.getContext("2d"), viewport: view }).promise;
-    slot.appendChild(cv);
+    /* v2.6rc2 fix: small cards cap at numPages=1 (original behaviour restored); big card loops every page and stacks them */
+    for (var pi = 1; pi <= (inZoom ? doc.numPages : Math.min(1, doc.numPages)); pi++) {
+      var page = await doc.getPage(pi);
+      var base = page.getViewport({ scale: 1 });
+      var fitW = inZoom ? avail : Math.min(avail, base.width);   // v2.6rc2: stretch-to-width inside the big card (portrait pages upscale to fill it), small cards keep natural size
+      var view = page.getViewport({ scale: fitW / base.width });
+      if (!inZoom && view.height > 520) view = page.getViewport({ scale: 520 / base.height });   // max-height clamp (small cards only)
+      var cv = document.createElement("canvas");          // pdf.js draws to a canvas, not HTML
+      cv.width = Math.floor(view.width);
+      cv.height = Math.floor(view.height);
+      await page.render({ canvasContext: cv.getContext("2d"), viewport: view }).promise;
+      slot.appendChild(cv);
+    }
   }
   async function renderHtmlDoc(slot) {                    // docx / odt -> capped HTML
     await loadLib("/libs/mammoth.browser.min.js");
@@ -2434,12 +2653,14 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       await loadLib("/libs/rtfjs.global.js");             // UMD script tag -> window.RTFRenderer
       var src = await (await fetch(slot.dataset.url)).text();   // .rtf is plain text to a browser fetch
       slot.innerHTML = "";
+      var inZoomRtf = !!slot.closest(".tb-zoom-wrap");   /* v2.6rc2 fix: rtf multi-page only inside the zoomed card; small cards keep first page */
       var res = window.RTFRenderer.render(src, slot);    // sync parse->layout->canvas, stacked vertically in the slot
       for (let i = 0; i < res.canvases.length; i++) {
         const cv = res.canvases[i];
-        if (i > 0) { cv.remove(); continue; }             // first page only - full document stays in the download
+        if (!inZoomRtf && i > 0) { cv.remove(); continue; }   /* v2.6rc2 fix: small card - strip every canvas past page 1 (restores original behaviour); big card keeps the whole document */
         cv.style.maxWidth = "100%";
         cv.style.height = "auto";
+        if (inZoomRtf) cv.style.width = "100%";   /* v2.6rc2 fix: RTFRenderer.render writes its own INLINE pixel width onto each canvas - that beats the stylesheet's width:100%, so only an inline override of equal rank can stretch a narrow internal page to fill the card */
       }
       if (!res || !res.pageCount) throw new Error("rtfjs produced no pages");
     } catch (e) {
@@ -2471,11 +2692,14 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     pre.textContent = lines.join("\n") + (lines.length ? "…" : "");
     slot.appendChild(pre);
   }
-  function renderIframe(slot) {                           // html file: sandbox="" = zero capabilities
-    var f = document.createElement("iframe");             // no allow-scripts, no same-origin escape
-    f.sandbox = "";
+  function renderIframe(slot) {                           // html file: sandbox="allow-scripts" - scripts run in an OPAQUE origin, zero parent escape
+    var f = document.createElement("iframe");             // the spliced copy's own dblclick glue postMessages "tb-close" up (the only channel that crosses a sandboxed frame)
+    f.sandbox = "allow-scripts";
     /* no srcdoc here at all: an empty one would beat `src` in the render order and show up as text */
-    f.src = slot.dataset.url;
+    f.scrolling = "no";                              // v2.6rc2: no inner scrollbars on small cards - same trim-only rule as text/archive
+    /* v2.6rc2: the preview iframe loads the WRAPPED copy (?preview=1) whose injected user-select:none + dblclick forwarder
+       own the in-frame behaviour; plain /files/ downloads keep the raw bytes */
+    f.src = slot.dataset.url + (slot.dataset.url.includes("?") ? "&" : "?") + "preview=1";
     slot.appendChild(f);
   }
   function renderMedia(slot) {                            // video / audio: native inline playback
@@ -2540,6 +2764,8 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     var slots = document.querySelectorAll(".preview-slot");
     for (var i = 0; i < slots.length; i++) render(slots[i]);   // every card, no hover needed
   }
+  // v2.6rc2: the zoom viewer re-renders canvas-based previews into its clone - expose exactly that, nothing more
+  window.__tbZoomRender = { pdf: renderPdf, rtf: renderRtf };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();
   // v2.4.x: the live-update/search render() below replaces #board wholesale, so any
@@ -2799,17 +3025,17 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .preview-slot { display: block; width: 100%; box-sizing: border-box;
   padding: 8px 10px; margin: 4px 0; overflow: hidden; }
 /* plain-text + archive previews (log/csv/ini/listings...): small mono, hard-capped - long
-   lines clip at the card edge. 348 px = exactly 20 lines x 17.4 px (12px font x 1.45), so the
-   full server-side 20-line budget stays visible instead of being clipped after ~13 lines */
-.preview-slot pre { font-size: 12px; line-height: 1.45;
-  white-space: pre; overflow: hidden; max-height: 348px; }
+   lines clip at the card edge. v2.6rc2 shrank the font to 10px x 1.5 = 15px/line, so the fixed
+   348 px cap shows ~23 uncapped lines while the server-side capped 20-line previews stay fully visible */
+.preview-slot pre { font-size: 10px; line-height: 1.5;
+  white-space: pre; overflow: hidden; max-height: 348px; }   /* v2.6rc2: a bit smaller, still trim-only (no scrollbars anywhere on small cards) */
 /* markdown / docx previews share one slightly smaller font and a bottom cap - right side is
    clipped by the slot's own overflow rule above */
-.preview-slot[data-type="markdown"], .preview-slot[data-type="office"] { font-size: 13px;
+.preview-slot[data-type="markdown"], .preview-slot[data-type="office"] { font-size: 11px;
   max-height: 420px; }
 /* xlsx preview: SheetJS renders a real <table> - compact grid, clipped on both sides like text */
 .preview-slot[data-type="excel"] { max-height: 420px; overflow: hidden; }
-.preview-slot table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.preview-slot table { border-collapse: collapse; width: 100%; font-size: 10px; }
 .preview-slot th, .preview-slot td { border: 1px solid rgba(128,128,128,.35); padding: 2px 6px;
   text-align: left; }
 /* pdf.js paints into a fixed-size canvas - centre it inside its padded slot so the visible gap
@@ -2817,7 +3043,8 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .preview-slot[data-type="pdf"] canvas { display: block; margin: 0 auto;
   border-radius: 4px; }
 /* html files and media players fill the card width (gap from slot padding), capped vertically */
-.preview-slot iframe { width: 100%; height: 380px; border: none; display: block; }
+.preview-slot iframe { width: 100%; height: 380px; border: none; display: block;
+  overflow: hidden; }   /* v2.6rc2: html previews trim right+bottom exactly like pre - the zoom scope below re-enables scrolling */
 .preview-slot video, .preview-slot audio { width: 100%; max-height: 320px;
   background: #000; border-radius: 4px; }
 /* v2.4.x: icon-type previews (.ico/.exe) centre the raster on both axes in the remaining
@@ -2828,6 +3055,56 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
   transform: translateX(-50%); white-space: nowrap; z-index: 1; }
 /* the "more content below" hint added by capBlocks */
 .preview-more { font-size: 11px; opacity: .6; text-align: center; margin-top: 4px; }
+/* v2.6rc2: double-click zoom viewer - a plain fixed wrapper sized by all four insets at once, so
+   both axes fill viewport-minus-margins (left+right together make axis-forgetting impossible);
+   the cloned .tilt is an ordinary child inside, keeping every theme rule but rotation/animation,
+   stretched to full width; in-card content unclipped + scrollable instead of clipped at card edge.
+   FLIP animates transform on the wrapper only (see the tb-zoom script above). */
+.tb-zoom-wrap { position: fixed !important; left: 28px; top: 28px; right: 28px; bottom: 48px;
+  overflow: hidden; z-index: 80; box-sizing: border-box;            /* v2.6rc3: scroll ownership moved to .tb-zoom-inner so the selection switch pinned here can't scroll away with content */
+  border: 1px solid rgba(128,140,160,.4);                             /* v2.6rc2: visible frame + deep halo so the big card reads as one raised surface
+   instead of blending into the wall-to-wall board behind it - comment must close BEFORE the next declaration, and the rule itself ends with } on the box-shadow line */
+  box-shadow: 0 24px 64px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.35); }
+/* v2.6rc3: text-selection switch - pinned top-left of the WRAP (which no longer scrolls itself), big card only; inverted+pressed state flips colour so it reads in every theme skin */
+.tb-zoom-inner { width: 100%; height: 100%; overflow: auto; box-sizing: border-box; }   /* scroll owner moved here so the switch stays pinned while content scrolls */
+.tb-sel-btn { position: absolute; left: 8px; top: 8px; z-index: 5; width: 26px; height: 26px; padding: 0; margin: 0; box-sizing: border-box; display: flex; align-items: center; justify-content: center; cursor: pointer;
+  color: #dbe4f0; background: rgba(15,20,32,.58); border: 1px solid rgba(128,140,160,.5); border-radius: 6px; }   /* v2.6rc3 fix (z-index: the universal .tilt:hover rule without !important still lifts the clone to z-index 3 over this chip - it must outrank that or it vanishes while hovered) + dark polarity = the original chip, byte-identical to what was already working */
+/* v2.6rc3 light themes: JS reads the sheet's own color-scheme at open() and tags the wrap with tb-sel-light - no CSS magic function involved at all */
+.tb-zoom-wrap.tb-sel-light .tb-sel-btn { color: var(--tb-ink, #2c3e50); background: rgba(255,255,255,.68); border-color: rgba(90,100,120,.55); }
+.tb-sel-btn svg * { fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; }
+.tb-sel-btn rect { stroke-dasharray: 2 1.4; }   /* dotted box around the I-beam = "text you can grab" */
+.tb-sel-btn:hover { background: rgba(15,20,32,.78); }
+.tb-zoom-wrap.tb-sel-light .tb-sel-btn:hover { background: rgba(255,255,255,.9); }
+.tb-sel-btn.on { color: #10161f; background: #dbe4f0; transform: translateY(1px); }   /* dark ON = the original inverted pair, untouched */
+.tb-zoom-wrap.tb-sel-light .tb-sel-btn.on { color: #fff; background: var(--tb-accent, #4a73b5); border-color: transparent; }   /* light ON = accent fill reads as pressed without inverting */   /* inverted + pressed = clearly stuck on */
+/* selection-mode overrides (v2.6rc3 extended): the WHOLE card becomes selectable while ON - plain tilt message text, file names on the bottom
+   download links and every preview alike; only control buttons stay locked (!important outranks the zoom block's own user-select:none on .tilt) */
+.tb-zoom-wrap.tb-sel .tilt, .tb-zoom-wrap.tb-sel .tilt * { user-select: text !important; -webkit-user-select: text !important; cursor: text; }
+.tb-zoom-wrap.tb-sel .tilt button { user-select: none !important; -webkit-user-select: none !important; cursor: pointer; }   /* rating + close cross keep control behaviour */
+/* doc-width zoom (tb-zoom-narrow): centred span like the board's nav bar - ~640 px wide, never inside
+   the 28 px side margins even on small viewports; full width stays the default for wide content */
+.tb-zoom-wrap.tb-zoom-narrow { left: max(28px, calc(50% - 304px)); right: max(28px, calc(50% - 304px)); }
+   /* v2.6rc2: span = the pager's own rendered width (.wrap caps at 640 but pads itself 16 px per side -> bar spans 608), so card edges line up with the nav bar, not .wrap's outer edge */
+.tb-zoom-wrap .tilt { margin: 0 !important; transition: none !important; transform: none !important;
+  max-width: none !important; box-sizing: border-box; min-height: 100%;        /* theme card cap (max-width: min(420px,90%)) is for the grid only - */
+  align-items: center !important; justify-content: center !important;
+  user-select: none; border-radius: 0 !important; }    /* v2.6rc2: square corners - a rounded clone would leak board
+                                                        content through its corner slivers inside the wrap frame */
+.tb-zoom-wrap .preview-slot, .tb-zoom-wrap .preview-slot * { user-select: none; }   /* v2.6rc2 fix: the previous `text` re-enable still caught "outside text" pixels - a <pre>'s box spans full card width and its empty lines are single newline nodes across that whole line, so dblclick selected blank fragments; previews are display-only (copy = download button), selection is off entirely */
+.tb-zoom-wrap .preview-slot { max-height: none !important; overflow: auto; max-width: 100%; }   /* wide tree lines h-scroll INSIDE the slot; many lines -> wrap v-scrolls */
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot { overflow-x: hidden; }        /* v2.6rc2: narrow variant = vertical scroll ONLY; oversized line ends clip at the card edge exactly like small cards do */
+/* v2.6rc2: image attachments in the big card - the span becomes block so a photo can't ride an inline baseline, and every raster fits the card width (height follows its own aspect) instead of overflowing it or staying stuck at its natural size */
+.tb-zoom-wrap .attach-img { display: block; margin: 0 auto; max-width: 100%; }
+.tb-zoom-wrap img.preview { display: block; margin: 0 auto; max-width: 100%; height: auto; box-sizing: border-box; }
+.tb-zoom-wrap .preview-slot video { max-height: none; height: calc(100vh - 160px); }   /* v2.6rc2: player fills the big card's content height instead of floating at its 320px small-card cap - letterboxing absorbs any aspect mismatch; audio stays a bar */
+.tb-zoom-wrap .preview-slot[data-type="rtf"] canvas { display: block; margin: 0 auto; width: 100%; height: auto; }   /* v2.6rc2 fix: definite width, not just a max - rtfjs canvases narrower than the card stretched to fill it (slight upscale, aspect preserved) instead of floating centred in gaps */
+.tb-zoom-wrap .preview-slot pre { max-height: none; overflow: visible; }
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="text"] pre,
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="archive"] pre { font-size: var(--tb-zs-fs, 12px); }   /* v2.6rc2: measured in open() so a full 80-char line spans the card width exactly */
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="office"],
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="markdown"] { font-size: var(--tb-zs-fs, 14px); line-height: 1.5; }   /* v2.6rc2: mammoth/marked output is live DOM <p>/<h*> straight in the slot (no <pre>), so the size rides on the slot itself and cascades to headings/prose */
+.tb-zoom-wrap .preview-more { display: none; }            /* the CSS backstop no longer clips here */
+.tb-zoom-wrap .preview-slot[data-type="html"] iframe { height: calc(100vh - 96px); overflow: auto; }   /* big card re-enables inner scrolling */
 </style>
 <script>/* v2.1.x: last-resort pass - whatever ran earlier (IIFEs, poller, cache),
    the locked page must end up with only the login dialog + settings gear visible.
@@ -3365,15 +3642,70 @@ class Handler(BaseHTTPRequestHandler):
             # v2.5: ?list=1 asks for the in-card preview of an archive - a generated text/plain listing, never raw bytes (plain download stays unchanged).
             # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z/.rar/.cab/.iso/.msi) OR _is_archive_name() - the name check still catches
             # split-volume parts like .zip.001 whose bare extension is not in the map, so both classifications stay in sync.
+            qs = parse_qs(parsed.query)
             if ((PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "archive" or _is_archive_name(name))
-                    and parse_qs(parsed.query).get("list") == ["1"]):  # v2.5: containers + volumes (+ .7z/.rar via PREVIEW_TYPES)
+                    and qs.get("list") == ["1"]):  # v2.5 gate unchanged; &full=1 (v2.6rc2 zoom view) lifts the card's line budget
                 try:  # fail-soft: a listing problem degrades to a note, never a 404 the browser can't display
-                    listing_text, _ok = _archive_listing(real, name)
+                    listing_text, _ok = _archive_listing(real, name, full=(qs.get("full") == ["1"]))
                 except Exception as e:
                     listing_text = f"listing failed ({e}) - download below"
                 self._send(200, listing_text.encode("utf-8"),
                            {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"})
                 return
+            # v2.6rc2: ?preview=1 on .html/.htm - the preview iframe loads this WRAPPED copy, not the raw file.
+            # user-select:none lives INSIDE the framed document (a sandboxed frame ignores every parent-page CSS rule,
+            # which is exactly why double-clicking empty space kept selecting text before), plus an injected mousedown detector: two presses within ~1s close the card (the OS 'dblclick'
+            # event only exists for faster double-taps, which is why closing used to fail sometimes) and its preventDefault
+            # swallows native text-selection at the root. Byte-level splice, no decoding - windows-1250 / cp936 originals keep their bytes intact; the response
+            # declares its charset explicitly (meta scan) instead of leaving encoding to browser auto-detection.
+            # Plain downloads and Range sync take the untouched stream path below; only this query-flagged view wraps.
+            if qs.get("preview") == ["1"] and name.lower().endswith((".html", ".htm")):
+                if os.path.getsize(real) <= 16 * 1024 * 1024:   # same ceiling as the JS TEXT_CAP - over it, fall through raw
+                    with open(real, "rb") as f:
+                        raw = f.read()
+                    # v2.6rc2 fix: national characters were lost because a bare Content-Type leaves encoding to browser luck.
+                    # Scan the first 4KB for a charset declaration (HTML5 requires it early) and say so explicitly;
+                    # BOM-prefixed files are handled natively by the parser before any meta is even read.
+                    mcs = re.search(rb"charset\s*=\s*[\"']?\s*([A-Za-z0-9_\-]+)", raw[:4096], re.IGNORECASE)
+                    ctype = "text/html; charset=" + mcs.group(1).decode("ascii") if mcs else "text/html"
+                    # v2.6rc2 fix: dblclick-inside-frame can't reach the parent by ANY event path (opaque sandbox origin),
+                    # so the splice now carries a tiny forwarder script too - postMessage is the one channel that crosses an
+                    # opaque frame; the preview iframe keeps only allow-scripts, never allow-same-origin, so this glue runs
+                    # in full isolation with zero parent-DOM escape. UTF-16 files get the glue re-encoded to match their BOM,
+                    # otherwise ASCII bytes inside a 2-byte stream would corrupt the first run of the document.
+                    # v2.6rc2 round 2: the marker is now DIRECTIONLESS ("tb-dbl") because a dblclick inside a SMALL card must
+                    # OPEN the zoom too - and native events never cross an opaque sandbox boundary, so ONLY this postMessage can
+                    # ever carry the gesture up; the parent resolves open-vs-close from its own state. Guard list shrank to media
+                    # only: inputs/labels/contenteditable were the leak zones (a saved copy of Tiltboard itself - full of <input>
+                    # and <label> - kept word-selecting through them), and a preview file has no business taking caret focus anyway.
+                    # v2.6rc2 round 3: the button guard was INVERTED in round 2 ("!e.button" returns on primary clicks, where
+                    # button===0) - left mousedowns never reached preventDefault or postMessage, which is why html frames kept
+                    # selecting text and stayed dblclick-dead in both directions despite clean splices. Now: skip non-primary.
+                    # v2.6rc3: the big-card selection switch reaches this doc through the ONLY channel that crosses an opaque sandbox origin -
+                    # parent posts {tbSel:boolean}, the glue mirrors it onto an <html> class (CSS flips user-select for every descendant), and while
+                    # set BOTH event handlers go fully silent so native drag + dblclick-word selection work unimpeded; copies already loaded keep their old behaviour until reloaded.
+                    style = (b"<style>*,::before,::after{user-select:none!important;-webkit-user-select:none!important}"
+                             b"html.tb-sel *,html.tb-sel ::before,html.tb-sel ::after{user-select:text!important;-webkit-user-select:text!important;cursor:text}</style>"
+                             b"<script>(function(){var last=0;window.addEventListener('message',function(ev){try{if(!ev.data||typeof ev.data!=='object')return;"
+                     b"document.documentElement.classList.toggle('tb-sel',!!ev.data.tbSel)}catch(_){}});"
+                     b"document.addEventListener('mousedown',function(e){"
+                     b"try{if(document.documentElement.classList.contains('tb-sel'))return;if(e.button)return;"
+                     b"if(e.target&&e.target.closest&&e.target.closest("
+                     b"'video,audio'))return;}catch(_){}"
+                     b"e.preventDefault();var t=Date.now(),d=t-last;last=d<1000?0:t;"
+                     b"if(d<1000)try{parent.postMessage('tb-dbl','*')}catch(_){}},true);"
+                     b"document.addEventListener('mouseup',function(){try{if(document.documentElement.classList.contains('tb-sel'))return;var s=getSelection&&getSelection();"
+                     b"if(s)s.removeAllRanges()}catch(_){}},true)})()</script>")
+                    bom = 2 if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else 0
+                    if bom:                                            # UTF-16 doc - ASCII patterns can never match its bytes, so the splice always lands right after its own BOM and the glue must speak UTF-16 too or it corrupts the first run of the document
+                        style = style.decode("ascii").encode("utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-16-be")   # no second BOM emitted - the file's stays at byte 0
+                    m = re.search(rb"</head>", raw, re.IGNORECASE)      # splice point: before </head>, else before <body>, else just past the BOM (bare fragment)
+                    if not m:
+                        m = re.search(rb"<body", raw, re.IGNORECASE)
+                    pos = max(m.start(), bom) if m else bom             # never land under a BOM; browser synthesizes html/head/body around a bare fragment too
+                    self._send(200, raw[:pos] + style + raw[pos:],
+                               {"Content-Type": ctype, "Cache-Control": "no-store"})
+                    return
             ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
             size = os.path.getsize(real)
             # v2.0.0: a Range request means the caller already holds the first N bytes and wants
@@ -4670,6 +5002,15 @@ def _sync_worker() -> None:
             first_tick = False
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """v2.6rc2: a client vanishing mid-response (tab closed, or dblclick-close killing an in-flight ?preview=1 fetch)
+       used to dump a full WinError 10053/10054 traceback per request - normal socket noise on a LAN board, not a fault."""
+    def handle_error(self, request, client_address):
+        exc = sys.exception()                       # set by the except-frame in process_request_thread that called us
+        if isinstance(exc, (ConnectionAbortedError, BrokenPipeError, ConnectionResetError)):
+            return                                  # browser went away mid-write - nothing to log
+        super().handle_error(request, client_address)
+
 def main():
     backfill_line_ids()  # v2.0.0 sync: stable-ID backfill + _id_seq seed (idempotent, always runs)
     restore_posts()
@@ -4679,7 +5020,7 @@ def main():
             log.warning("server_1_sync set but pass_full_access empty - "
                         "a password-protected peer board will reject this server's sync")
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server = QuietThreadingHTTPServer((HOST, PORT), Handler)
     except OSError as e:  # port already in use etc. - record it instead of dying silently
         log.error("cannot bind %s:%d: %s", HOST, PORT, e)
         sys.exit(1)
