@@ -201,6 +201,9 @@ PREVIEW_TYPES = {
     ".wmf": "wmf",   # v2.4.x: bare metafile / native icon / exe's first icon - GDI+ raster on server
     ".ico": "ico",
     ".exe": "exe",
+    ".psd": "psd", ".tif": "tiff", ".tiff": "tiff",   # v2.8rc1: Pillow-rasterised bitmaps - server PNG cache, same honest-fallback contract as wmf
+    ".tga": "tga", ".pcx": "pcx",
+    ".dxf": "dxf",   # v2.8rc1: vendored dxf-viewer ESM bundle in libs/ (three.js included) - zero network, zero pip; .ai/.eps are deliberately NOT here - they are sniffed per file at card bake
     ".txt": "text", ".log": "text", ".csv": "text", ".ini": "text", ".conf": "text",   # plain-text family stays uncoloured by contract
     ".c": "code", ".cc": "code", ".cpp": "code", ".cxx": "code", ".h": "code",   # v2.7RC6: Prism-highlighted source (renderCode) - .h rides the cpp grammar as its superset
     ".cs": "code", ".vb": "code", ".vbs": "code", ".bas": "code", ".java": "code", ".js": "code",
@@ -1630,7 +1633,15 @@ def describe_attach(local_path: str | None) -> dict | None:
     if FILE_PREVIEW:
         # v2.3.0+ in-card preview type; v2.6RC1: "file_preview": 0 skips the lookup entirely so cards
         # fall back to the plain download link exactly like pre-v2.4 (images keep their <img>, they never had this key)
-        ptype = PREVIEW_TYPES.get(ext) or ("archive" if _is_archive_name(name) else None)  # v2.5: split volumes too
+        if ext in (".ai", ".eps"):   # v2.8rc1: Illustrator's "Create PDF compatible file" output and dual-encoded EPS literally start with %PDF- - sniff it and route straight into the pdf viewer (pdf.js locates its xref at EOF, the PS-era preamble is tolerated). Pure PostScript keeps no preview slot at all - Pillow 10.x dropped PsImagePlugin entirely, so there is NO pure-Python reader left to try; Ghostscript would be a system binary and stays outside this model
+            ptype = None
+            try:
+                with open(real, "rb") as fh:
+                    ptype = "pdf" if b"%PDF-" in fh.read(65536) else None
+            except OSError:
+                pass
+        else:
+            ptype = PREVIEW_TYPES.get(ext) or ("archive" if _is_archive_name(name) else None)  # v2.5: split volumes too
     else:
         ptype = None
     return {"url": "/files/" + quote(name), "name": name,
@@ -3028,7 +3039,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     for (const slot of slots) {
       const t = slot.dataset.type, url = slot.dataset.url;
       if (!url) continue;
-      if (t === "pdf" || t === "rtf") {
+      if (t === "pdf" || t === "rtf" || t === "dxf") {   // v2.8rc1: DXF joins the canvas-bridge group - its pixels die with cloneNode just like pdf/rtf's
         const rr = window.__tbZoomRender && window.__tbZoomRender[t];
         if (!rr) continue;                                          // preview script never ran? keep the clone's empty canvas as-is
         (async () => {                                              // fail soft: a broken re-render must not kill the zoom view
@@ -3140,6 +3151,9 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       wrap.style.transform = "scale(.2)";
     }
     setTimeout(() => {
+      wrap.querySelectorAll(".preview-slot").forEach((s) => {   // v2.8rc1: free the big card's WebGL context before its canvas leaves the DOM - otherwise every open/close cycle leaks one and Chrome kills rendering after ~15
+        if (typeof s.__tbDxfDestroy === "function") try { s.__tbDxfDestroy(); } catch (_) {}
+      });
       wrap.remove();
       if (zoomed === z) zoomed = null;                 // a fresh open may already own the slot
       busy = false;
@@ -3650,6 +3664,34 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     im.src = "/" + t + "/" + unescape(encodeURIComponent(slot.dataset.url.slice("/files/".length)));
     slot.appendChild(im);
   }
+  function renderRastPreview(slot) {                // v2.8rc1: .psd/.tif(f)/.tga/.pcx -> server-side Pillow raster (cached PNG)
+    var im = document.createElement("img");
+    im.style.cssText = "max-width:100%;height:auto;display:block;margin:0 auto;background:#fff;border-radius:4px";
+    /* v2.8rc1: a 2nd failure must not rewrite the slot - the big-card re-render runs in parallel with this small one and both share the same dataset.url; the onerror line is already there */
+    im.onerror = () => { if (slot.firstChild === im) slot.textContent = "preview unavailable - download below"; };
+    im.src = "/" + slot.dataset.type + "/" + unescape(encodeURIComponent(slot.dataset.url.slice("/files/".length)));
+    slot.appendChild(im);
+  }
+  /* v2.8rc1: live DXF viewers must be destroyed when their card is re-rendered or the zoom closes, otherwise every open leaks a WebGL context (Chrome caps active contexts and the next drawing silently dies) */
+  var dxfLive = [];
+  async function renderDxf(slot) {                 // v2.8rc1: vendored dxf-viewer bundle - one ESM file in libs/ with three.js inside, zero network / zero pip
+    slot.textContent = "";
+    for (var i = dxfLive.length - 1; i >= 0; i--)   // a re-render of this exact slot destroys its old viewer first
+      if (dxfLive[i].el === slot) { try { dxfLive[i].viewer.Destroy(); } catch (_) {} dxfLive.splice(i, 1); }
+    var mod = await import("/libs/dxf-viewer.min.mjs");   // module cache - loaded once per page regardless of card count
+    var inZoom = !!(slot.closest && slot.closest(".tb-zoom-wrap"));   // same idiom as renderPdf: the big card renders full-size, everything else stays miniature
+    var box = document.createElement("div");
+    box.style.cssText = "width:100%;height:" + (inZoom ? "76vh" : "235px") + ";background:#fff;border-radius:4px;overflow:hidden";
+    slot.appendChild(box);
+    var viewer = new mod.DxfViewer(box, { autoResize: true });   // the library creates its own canvas inside the box and tracks its size
+    dxfLive.push({ el: slot, viewer: viewer });
+    slot.__tbDxfDestroy = function () { try { viewer.Destroy(); } catch (_) {} };   // v2.8rc1: the zoom close() reads this DOM-node stash - a self-contained closure needs no cross-IIFE reference
+    await viewer.Load({ url: slot.dataset.url });                // no workerFactory on purpose - main-thread parse, no separate worker file to serve
+    try {                                                        // fit the drawing into view once loaded; a missing/odd Bounds shape degrades to the library's default framing instead of killing the card
+      var b = viewer.GetBounds();
+      if (b && b.min && b.max) viewer.FitView(b.min.x, b.max.x, b.min.y, b.max.y);
+    } catch (_) {}
+  }
   function hint() {
     var h = document.createElement("div");
     h.className = "preview-more";
@@ -3683,11 +3725,13 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "excel") await renderExcel(slot);
       else if (t === "rtf") await renderRtf(slot);
       else if (t === "wmf" || t === "ico" || t === "exe") renderGdiPreview(slot, t);
+      else if (t === "psd" || t === "tiff" || t === "tga" || t === "pcx") renderRastPreview(slot);   // v2.8rc1: Pillow-rasterised bitmaps - server PNG cache, identical contract to wmf
       else if (t === "office_text") await renderOfficeText(slot);   // v2.7RC1: pptx + ODF text extract
       else if (t === "text") await renderText(slot);
       else if (t === "code") await renderCode(slot);   // v2.7RC6: Prism-highlighted source family
       else if (t === "html") renderIframe(slot);
       else if (t === "media") renderMedia(slot);
+      else if (t === "dxf") await renderDxf(slot);           // v2.8rc1: vendored dxf-viewer canvas drawing
       else if (t === "archive") await renderArchive(slot);   // v2.5: server-generated listing
     } catch (e) {                                         // one broken file must not kill the page
       console.warn("preview failed:", slot.dataset.url, e);
@@ -3695,11 +3739,13 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     }
   }
   function boot() {
+    for (var d = dxfLive.length - 1; d >= 0; d--) { try { dxfLive[d].viewer.Destroy(); } catch (_) {} }   // v2.8rc1: the board swap wiped every small-card canvas - free their WebGL contexts before re-rendering
+    dxfLive.length = 0;
     var slots = document.querySelectorAll(".preview-slot");
     for (var i = 0; i < slots.length; i++) render(slots[i]);   // every card, no hover needed
   }
   // v2.6rc2: the zoom viewer re-renders canvas-based previews into its clone - expose exactly that, nothing more
-  window.__tbZoomRender = { pdf: renderPdf, rtf: renderRtf };
+  window.__tbZoomRender = { pdf: renderPdf, rtf: renderRtf, dxf: renderDxf };   // v2.8rc1: DXF re-renders full-size in the big card through the same canvas bridge
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();
   // v2.4.x: the live-update/search render() below replaces #board wholesale, so any
@@ -4582,6 +4628,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b"Not found")
                 return
             ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            if name.lower().endswith((".js", ".mjs")):   # v2.8rc1: dynamic import() of the vendored ESM bundle is MIME-gated - Python's mimetypes table misses .mjs and Chrome refuses an octet-stream module outright
+                ctype = "text/javascript"
             with open(real, "rb") as f:
                 body = f.read()
             # version-pinned files: cache them for a year, re-validated only on app update
@@ -4589,6 +4637,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "Cache-Control": "public, max-age=31536000"})
         elif path.startswith(("/wmf/", "/ico/", "/exe/")):  # v2.4.x: GDI+ raster previews (.wmf/.ico/.exe)
             self._gdi_preview(path)
+        elif path.startswith(("/psd/", "/tif/", "/tiff/", "/tga/", "/pcx/")):   # v2.8rc1: Pillow-rasterised bitmap previews
+            self._pil_preview(path)
         elif path.startswith("/logo/"):  # v1.16.1: static assets for header.html from <app-folder>/logo/
             name = unquote(path[len("/logo/"):])
             root = os.path.realpath(os.path.join(BASE_DIR, "logo"))
@@ -4876,6 +4926,74 @@ class Handler(BaseHTTPRequestHandler):
         if "SAVED" not in (r.stdout or ""):  # GDI+ rejected it - let the caller's fallback fire
             return False
         log.debug("gdi raster ok: %s -> png in cache", os.path.basename(src))
+        return True
+
+    _PIL_PREFIXES = {"psd": ("psd",), "tif": ("tif",), "tiff": ("tif", "tiff"),   # v2.8rc1: route prefix -> accepted real extensions (.tif/.tiff share one viewer type)
+                    "tga": ("tga",), "pcx": ("pcx",)}
+
+    def _pil_preview(self, path: str) -> None:
+        """v2.8rc1: serve /psd/, /tif(f)/, /tga/ and /pcx/ as cached PNG previews.
+
+        Same contract as _gdi_preview - cache beside the app folder, staleness by mtime,
+        every failure logged so a 404 always has a named reason on the server side."""
+        ext = path.split("/")[1]
+        name = unquote(path[len(ext) + 2:])
+        real = os.path.realpath(os.path.join(DATA_FOLDER, name))
+        root = os.path.realpath(DATA_FOLDER)
+        try:
+            contained = os.path.commonpath([real, root]) == root
+        except ValueError:
+            contained = False
+        real_ext = os.path.splitext(name)[1].lower().lstrip(".")
+        if not contained or real_ext not in self._PIL_PREFIXES.get(ext, ()):   # extension must belong to its own route prefix
+            log.warning("%s preview 404 for %r - not in data/ or extension mismatch", ext, name)
+            self._send(404, b"Not found")
+            return
+        cache_dir = os.path.join(BASE_DIR, "_cache", real_ext)
+        cached = os.path.realpath(os.path.join(cache_dir, os.path.basename(name) + ".png"))
+        if not os.path.isfile(real):
+            log.warning("%s preview 404 for %r - file missing in data/", ext, name)
+            self._send(404, b"Not found")
+            return
+        if not (os.path.isfile(cached) and os.path.getmtime(cached) >= os.path.getmtime(real)):
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                if not self._pil_rasterize(real, cached):
+                    log.warning("%s preview of %s failed - Pillow could not rasterise it", ext, name)
+            except Exception as e:   # conversion crashed -> client falls back to download-only
+                log.warning("%s preview of %s failed: %s: %s", ext, name,
+                            type(e).__name__, str(e).strip()[:300])
+        if not (os.path.isfile(cached)
+                and cached.startswith(os.path.realpath(cache_dir) + os.sep)):   # traversal guard
+            log.warning("%s preview 404 for %r after conversion - cache empty", ext, name)
+            self._send(404, b"Not found")
+            return
+        with open(cached, "rb") as f:
+            body = f.read()
+        self._send(200, body, {"Content-Type": "image/png", "Cache-Control": "public, max-age=86400"})
+
+    @staticmethod
+    def _pil_rasterize(src: str, dst: str) -> bool:
+        """v2.8rc1: .psd/.tif/.tiff/.tga/.pcx -> flattened PNG through Pillow (in-process).
+
+        Unlike the GDI+ path there is no subprocess - Pillow's own readers composite PSD layer stacks,
+        de-palette TGA and decode classic PCX natively. The wheel is imported lazily inside this function:
+        with "file_preview": 0 nothing preview-related may import at all, and a missing wheel degrades
+        to one honest card line + this single warning instead of a startup crash."""
+        try:
+            from PIL import Image   # lazy on purpose - see the contract note above
+        except ImportError:
+            log.warning("bitmap preview unavailable - Pillow not importable; pip install pillow")
+            return False
+        im = Image.open(src)
+        im.load()                                # force the full decode now (a PSD composite flattens here)
+        rgb = im.convert("RGB")                  # palettes / alpha / CMYK all normalise to one storable format
+        w, h = rgb.size
+        if w < 2 or h < 2:
+            return False
+        if w > 1920:                             # same ceiling the GDI+ script applies - no multi-megapixel card images
+            rgb = rgb.resize((1920, max(2, int(h * 1920 / w))), Image.LANCZOS)
+        rgb.save(dst, "PNG")
         return True
 
 
