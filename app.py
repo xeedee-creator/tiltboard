@@ -33,6 +33,8 @@ import time  # v2.0.0: sync worker pacing and retry backoff
 import urllib.request
 import queue  # v2.0.0: local commit actions awaiting forwarding to the passive board
 import zipfile  # v2.5.0: in-card archive listings (zip)
+from xml.etree import ElementTree as ET   # v2.7RC1: ODF content.xml text extract (odt/ods/odp), zero third-party library
+from xml.sax.saxutils import escape        # v2.7RC1 tier A: escapes office span text so <>&" stay inert in the html fragment
 import tarfile  # v2.5.0: in-card archive listings (tar/tgz/gz-tarball)
 import gzip     # v2.5.0: single-file gzip archives
 
@@ -184,7 +186,15 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 # here (old .xls binary format has no client-side renderer) keeps the download link only.
 PREVIEW_TYPES = {
     ".pdf": "pdf",
-    ".docx": "office", ".odt": "office",
+    ".docx": "office",
+    # v2.7RC1 tier A: .pptx (python-pptx rich walk) + ODF family (.odt/.ods/.odp, stdlib zip+XML only - no LibreOffice,
+    # no third-party wheel) extract FORMATTED body text server-side as an HTML fragment for the preview slot: per-run
+    # font size / bold / italic / color survive into <span> styling; slides render as absolutely-positioned miniature boxes with proportional cqw font sizing + solid fill colours, text-first (no images);
+    # small cards cap at 20 rows, &full=1 lifts that budget for the zoom view. .docx above stays on mammoth (a genuinely
+    # different OOXML parser), and .odt is deliberately pulled OFF "office" here because mammoth chokes on ODF content.xml -
+    # that mis-routing was silently broken before this fix.
+    ".pptx": "office_text",
+    ".odt": "office_text", ".ods": "office_text", ".odp": "office_text",
     ".xlsx": "excel",
     ".md": "markdown", ".markdown": "markdown",
     ".rtf": "rtf",
@@ -276,6 +286,582 @@ def _libarchive_entries(real: str):
             is_dir = bool(e.filetype.IFDIR)
             entries.append((nm, is_dir, 0 if is_dir else int(e.size)))
         return entries
+
+
+def _office_text_listing(real: str, name: str, full: bool = False):
+    """v2.7RC1 tier A: FORMATTED body text of a .pptx deck or ODF (.odt/.ods/.odp) document as an HTML fragment
+    for the in-card preview slot - font size / bold / italic / color survive per run (inline <span> styling with
+    true pt sizes), slides get "Slide N of M" separators; no extraction to disk, never raw binary on the client side.
+    Small cards cap at ROW_BUDGET rows with an honest tail exactly like _archive_listing does; the zoom view re-fetches
+    with full=True for the whole document (plus its own hard safety cap).
+
+    .pptx needs python-pptx (lazy import; degrades to one honest card line + a one-shot log.warning when the wheel is
+    absent, the exact pattern _archive_listing uses for py7zr/rarfile). ODF containers need nothing but stdlib
+    zipfile + xml.etree: content.xml carries every paragraph/heading/table cell and styles.xml holds their font props."""
+    ROW_BUDGET = 20      # small-card row cap - mirrors _archive_listing's capped-listing behaviour one-for-one
+    HARD_CAP   = 3000    # pathological deck/document guard; applies even in full mode - an honest tail beats a memory blowout on the card canvas
+    ext = os.path.splitext(name)[1].lower()
+
+    def esc(t):
+        return escape(str(t))
+
+    def run_span(text, p):      # p = resolved props dict {f,size,b,i,c} - only positives emitted, lean markup otherwise
+        style = ""
+        if p.get("f"):    style += "font-family:'%s';" % p["f"].replace("'", "\\'")   # single-quoted form: names like Courier New need the space-safe quoting; any embedded quote escaped per css
+        if p.get("size"): style += "font-size:%gpt;" % p["size"]   # css pt unit == true point size, no conversion guesswork
+        if p.get("b"):    style += "font-weight:bold;"
+        if p.get("i"):    style += "font-style:italic;"
+        if p.get("c"):    style += "color:%s;" % p["c"]             # only ever a validated #hex or bare css colour name
+        body = esc(text)
+        return '<span style="%s">%s</span>' % (style, body) if style else body
+
+    blocks = []   # one counted row each: a paragraph div, a table-row div or a slide separator
+
+    def finish():   # shared tail assembly - the pptx branch returns through this BEFORE the ODF code below can run (that fall-through was the tier A bug); odf falls in after building its blocks
+        nonlocal blocks
+        if not blocks:
+            return "no readable content - download below"
+        n = len(blocks)
+        if n > HARD_CAP:   # pathological deck/document guard applies even in full mode - an honest tail beats a memory blowout on the card canvas
+            blocks = blocks[:HARD_CAP] + ['<div class="offmore">… truncated - full document via download below</div>']
+        elif not full and n > ROW_BUDGET:   # small-card row budget mirrors _archive_listing's capped listing behaviour one-for-one
+            blocks = blocks[:ROW_BUDGET] + ['<div class="offmore">… %d more rows</div>' % (n - ROW_BUDGET)]
+        return "".join(blocks)
+
+    if ext == ".pptx":
+        try:
+            import pptx  # lazy on purpose - a missing wheel must never crash the whole server
+        except ImportError:
+            if not getattr(_office_text_listing, "_pptx_warned", False):
+                _office_text_listing._pptx_warned = True
+                log.warning("pptx preview unavailable - python-pptx missing from interpreter; pip install python-pptx (dev) or add collect_all('python-pptx') to tiltboard.spec before exe rebuild")
+            return "needs python-pptx - install it or use download below"   # one honest card line, same shape as the archive lib-missing lines
+        try:
+            prs = pptx.Presentation(real)
+        except Exception as e:  # corrupt/truncated deck -> one honest line, same shape every other listing failure takes
+            return "unreadable pptx (%s) - download below" % esc(e)
+        slides = list(prs.slides)   # len() for the separators; a slide-deck-sized deck is fine in memory (the output cap bounds what ships)
+        total = max(len(slides), 1)
+        SW, SH = int(prs.slide_width or 12192000), int(prs.slide_height or 6858000)   # EMU slide box; a hand-rolled deck without sldSz falls back to standard 16:9
+        AR = "%d/%d" % (SW, SH)      # aspect-ratio accepts the raw integer pair directly - browsers reduce it internally
+        AR_TALL = "%d/%d" % (SW, int(SH * 1.5))   # miniature-only probe canvas: same width, slide box +50% taller so clipped entries surface; zoom keeps the authentic ratio
+
+        def run2(t, p):   # pptx-local span variant of run_span: the first declaration is a readable clamped-pt fallback for cqw-less browsers,
+            st = ""       # the proportional cqw second one wins in modern ones - cover titles stay proportionally loud at any card width
+                          # without the old true-absolute-pt blowout on small cards; family emission mirrors run_span byte-for-byte
+            if p.get("f"):      st += "font-family:'%s';" % p["f"].replace("'", "\\'")
+            else:               st += "font-family:'Calibri','Segoe UI',sans-serif;"   # unsized-typeface runs inherit PowerPoint's own default family instead of the browser's wider Arial metrics - at miniature scale that difference decides whether a borderline line like 'Table of Contents:' wraps or not
+            if p.get("size"):
+                sz = p["size"] * (1.5 if not full else 1.0)   # v2.7RC1 gap-comparison probe per his explicit request - miniature fonts +50% proportionally so he can measure whether gaps shrink relative to ink; reverts to plain pass-through on his verdict
+                st += "font-size:%gpt;font-size:%gcqw;" % (min(max(sz, 6.0), 32.0), round(sz * 1270000 / SW, 3))   # uniform-scale cqw: rendered px must equal S_pt*12700 EMU * Wpx/SW_emu, so the cqw value is S_pt*1,270,000/SW_emu - the old *4/3*9525 form was 100x too small and collapsed a 70pt cover title to sub-pixel (slide 1 rendered blank)
+            if p.get("b"):      st += "font-weight:bold;"
+            if p.get("i"):      st += "font-style:italic;"
+            if p.get("c"):      st += "color:%s;" % p["c"]      # only ever a validated #hex or bare css colour name, same contract as run_span
+            body = esc(t)
+            return '<span style="%s">%s</span>' % (st, body) if st else body
+
+        def props_of(run):   # size/b/i/c resolution - theme-based colours set no key so the span inherits slot colour honestly instead of faking a guess
+            p = {}
+            try:
+                sz = run.font.size
+                if sz is not None:
+                    p["size"] = round(sz.pt, 1)
+            except Exception: pass
+            try:
+                if run.font.bold:   p["b"] = True      # explicit False emits nothing - no font-weight:normal noise
+                if run.font.italic: p["i"] = True
+            except Exception: pass
+            try:
+                fn = run.font.name     # the run's own a:latin typeface; None when inherited from theme/master -> key stays unset, honestly
+                if fn: p["f"] = fn
+            except Exception: pass
+            try:
+                rgb = run.font.color.rgb     # raises for theme-based colour types -> key stays unset, inherited colour stands
+                if rgb is not None:
+                    p["c"] = "#" + str(rgb)   # RGBColor str()s to RRGGBB without the leading hash
+            except Exception: pass
+            if "size" not in p:              # no explicit run size anywhere on this shape - theme/master inheritance
+                p["size"] = 18.0             # standard body point size, the honest approximation; true inherited values would need master txStyles archaeology beyond card-preview scope (unsized runs used to render at slot-base px and blow up every miniature box)
+            return p
+
+        def shape_block(sh):   # one absolutely-positioned div per text/table shape - rough on-screen position; missing coords degrade to a plain flow div inside the box
+            pos, bg = "", ""
+            wrap_none = False
+            try:   # bodyPr@wrap="none" boxes (the fixture's slide-7 kit/incident columns) draw each paragraph as ONE unbroken line past their own edge in PowerPoint - a width cap would wrap mid-sentence against the original render, so they carry no width and never clip (their source box is 6.35% wide yet holds full sentences on single lines)
+                bpr = sh.text_frame._txBody.find(pptx.oxml.ns.qn("a:bodyPr"))
+                if bpr is not None and bpr.get("wrap") == "none": wrap_none = True
+            except Exception: pass   # picture shapes raise on .text_frame before it matters - the table branch below never reads this flag
+            lh = "1" if not full else "1.25"   # small-card miniature ships tight single leading - at micro scale a 1.25 line-height renders every entry as text-line/void stripes that read as phantom blank lines between consecutive entries; zoom keeps the verified 1.25 untouched
+            try:
+                L, T, Wd, Ht = sh.left, sh.top, sh.width, sh.height
+                if None not in (L, T):
+                    lp = max(0.0, min(100.0, L * 100.0 / SW))
+                    tp = max(0.0, min(100.0, T * 100.0 / SH))
+                    if wrap_none:   # no width cap, no height clip - the line runs as far right as PowerPoint lets it, past its own box edge
+                        pos = "position:absolute;left:%g%%;top:%g%%;white-space:nowrap;line-height:%s;" % (lp, tp, lh)
+                    elif Wd is not None:   # true source coordinates always win - the old <12% flow-demotion dropped narrow boxes into top-left flow where their text mixed over the slide's positioned title box; hairline-narrow ones now widen instead of losing position, and every box with a real height clips its own overflow like PowerPoint does
+                        wid = Wd * 100.0 / SW * (1.5 if not full else 1.0)   # v2.7RC1 probe: miniature boxes scale with their +50% font or the formerly one-line text wraps to two - left/top stay put, dense horizontal neighbours may overlap on some slides; accepted for this measurement round per his explicit request
+                        wid = min(wid, max(0.5, 100.0 - lp))   # never run past the slide's right edge even when scaled wide
+                        if wid < 12.0:           # narrower than ~1/8 of the slide can't hold its text at miniature scale - widen to a readable floor clamped inside the remaining slide space instead of rendering one-word-per-line columns or dropping into flow
+                            wid = min(max(wid, 30.0), 100.0 - lp)
+                        pos = "position:absolute;left:%g%%;top:%g%%;width:%g%%;line-height:%s;" % (lp, tp, max(0.5, wid), lh)   # inline line-height on the div itself - theme sheets inherited loose body leading through the cascade and rendered every text group double-spaced; an inline declaration beats any sheet rule without exception
+                        # small-card boxes deliberately ship WITHOUT a height clip now - source-% clips kept re-hiding entry tails every time fonts grew, and the AR_TALL stretched canvas gives the unclipped absolute box its vertical room instead; content-sized divs end exactly where their last ink line ends
+            except Exception: pass
+            try:   # solid fills only - theme/image backgrounds raise and degrade to transparent honestly (same contract as run colours)
+                rgb = sh.fill.fore_color.rgb
+                if rgb is not None: bg += "background:#%s;" % str(rgb)
+            except Exception: pass
+            body = ""
+            has_ink = False   # strut spans of empty paragraphs are markup without visible ink - the skip test must not mistake them for content or every endParaRPr-only textbox would paint an invisible positioned row
+            try:
+                if getattr(sh, "has_table", False):   # tables keep the trow look inside their positioned box - every cell rides the same run pipeline as text shapes so its font sizes stay miniature-scaled too (bare esc() cells used to render at slot-base px and overflow their absolute boxes into neighbours)
+                    rowbits = []
+                    for tr in sh.table.rows:
+                        cellfrags = []
+                        for c in tr.cells:
+                            parbits = []
+                            try:
+                                for para in c.text_frame.paragraphs:
+                                    bits = "".join(run2(t.text or "", props_of(t)) for t in para.runs)
+                                    if bits.strip(): parbits.append(bits)
+                            except Exception: pass
+                            cellfrags.append("<br>".join(parbits) if parbits else "")
+                        cells = [x for x in cellfrags if x]
+                        if cells: rowbits.append('<div class="trow">%s</div>' % " | ".join(cells))
+                    body = "".join(rowbits)
+                    has_ink = bool(body.strip())
+                else:
+                    def bullet(para):   # a:pPr/a:buChar literal glyph (the Wingdings markers PowerPoint paints left of each slide-7 line, red on the incident one) - buAutoNum/buNone stay out of card-preview scope honestly
+                        try:
+                            ppr = para._p.find(pptx.oxml.ns.qn("a:pPr"))
+                            if ppr is None: return ""
+                            ch_el = ppr.find(pptx.oxml.ns.qn("a:buChar"))
+                            if ch_el is None or not ch_el.get("char"): return ""
+                            fam = ""
+                            bf = ppr.find(pptx.oxml.ns.qn("a:buFont"))
+                            if bf is not None and bf.get("typeface"): fam = "font-family:'%s';" % bf.get("typeface").replace("'", "\\'")   # buFont typeface like Wingdings rides the marker span so PUA chars render as glyphs, not tofu
+                            return '<span style="%s">%s</span> ' % (fam, esc(ch_el.get("char")))
+                        except Exception:
+                            return ""
+                    def ppr_spacing(para):   # a:pPr -> (space-before strut html, line-height style string, space-after strut html) - PowerPoint's own spacing model finally rides the card: lnSpc@spcPct is a multiplier of single (val 100000 IS "single", exactly what a numeric CSS line-height expresses), spcPts are absolute pt riding run2's uniform-scale dual declaration; spcBef/spcAft become strut voids sized pct-times-dominant-run-size or raw pts, joined by the same <br> machinery as empty paragraphs so they render identically to an author-placed blank line
+                        try: ppr = para._p.find(pptx.oxml.ns.qn("a:pPr"))
+                        except Exception:
+                            return "", "", ""
+                        if ppr is None: return "", "", ""
+                        lh, sb, sa = "", "", ""
+                        base_sz = 18.0   # pct-measured before/after space scales off the paragraph's dominant run size - PowerPoint measures it against that text's single-line height; an unsized run falls back to the same honest default run2 applies
+                        try:
+                            for t in para.runs:
+                                q = props_of(t)
+                                if q.get("size"): base_sz = q["size"]; break
+                        except Exception: pass
+                        for c in ppr:
+                            n = c.tag.split("}")[-1]
+                            if n not in ("lnSpc", "spcBef", "spcAft"): continue
+                            ch = list(c)
+                            if not ch or not ch[0].get("val"): continue
+                            try: v = int(ch[0].get("val"))
+                            except Exception: continue
+                            cn = ch[0].tag.split("}")[-1]
+                            if n == "lnSpc":
+                                if cn == "spcPct" and 0 < v <= 200000:
+                                    lh = "line-height:%g;" % (v / 100000.0)   # the numeric multiplier IS PowerPoint's pct-of-single unit; >2x skips honestly instead of blowing out a miniature line box
+                                elif cn == "spcPts" and v > 0:
+                                    pts = v / 100.0
+                                    lh = "line-height:%gpt;line-height:%gcqw;" % (pts, round(pts * 1270000 / SW, 3))   # exact/at-least pt line heights ride the identical uniform-scale declaration run sizes use
+                            else:
+                                if cn == "spcPct" and v > 0: sz = base_sz * v / 100000.0
+                                elif cn == "spcPts" and v > 0: sz = v / 100.0
+                                else: continue
+                                sp = run2("\u200b", {"size": sz})
+                                if n == "spcBef": sb += sp
+                                else: sa += sp   # both land as parbits entries around the paragraph text - one void per rule, never stacked fabrications
+                        return sb, lh, sa
+                    def rpr_bits(c):   # <a:rPr> attribute resolution mirrored from props_of - sz counts hundredths of a point, b/i only on explicit 1/true, latin typeface + srgbClr colour read off the raw children so sibling line-break elements can never interfere
+                        p = {}
+                        if c.get("sz"): p["size"] = int(c.get("sz")) / 100.0
+                        if c.get("b") in ("1", "true"): p["b"] = True
+                        if c.get("i") in ("1", "true"): p["i"] = True
+                        for cc in c:   # a:rPr children of interest - theme-based colour types leave the key unset, same honest contract as props_of
+                            n2 = cc.tag.split("}")[-1]
+                            if n2 == "latin" and cc.get("typeface"): p["f"] = cc.get("typeface")
+                            elif n2 == "solidFill":
+                                for ccc in cc:
+                                    if ccc.tag.split("}")[-1] == "srgbClr" and ccc.get("val"): p["c"] = "#" + ccc.get("val")
+                        return p
+
+                    def para_bits(para):   # ordered child walk of the raw a:p element - python-pptx's .runs silently drops the <a:br/> line-break elements that sit BETWEEN runs (the fixture's slide-5 right box is ONE paragraph whose four visual lines exist purely from three a:brs; a run-only join glues them into one unbroken line that then clips mid-word at the slide edge), so document order comes straight off the XML
+                        bits = []
+                        for c in para._p:
+                            n = c.tag.split("}")[-1]
+                            if n == "r":   # a:r children: rPr and t in any schema-legal order
+                                text, p = "", {}
+                                for cc in c:
+                                    m = cc.tag.split("}")[-1]
+                                    if m == "t": text = cc.text or ""
+                                    elif m == "rPr": p = rpr_bits(cc)
+                                if "size" not in p: p["size"] = 18.0   # the same honest inheritance approximation props_of applies to unsized runs - true theme values would need master txStyles archaeology beyond card-preview scope
+                                bits.append(run2(text, p))
+                            elif n == "br": bits.append("<br>")   # a hard line break exactly where PowerPoint draws one; endParaRPr/fld/pPr fall through unread honestly like the old .runs pass did
+                        return "".join(bits)
+
+                    parbits = []
+                    for para in sh.text_frame.paragraphs:   # every source paragraph maps 1:1 to its rendered line(s) - PowerPoint draws an endParaRPr-only (or whitespace-only) paragraph as a real blank line, so the gap stays exactly where the author put it (slide-1 header->items, slide-3 block separation); internal a:br breaks stay inside that one entry, consecutive empty paragraphs stack into that many lines like the original render
+                        plain = "".join(r.text for r in para.runs).strip()
+                        if plain:
+                            has_ink = True
+                            sb, lhstyle, sa = ppr_spacing(para)   # author-set spacing finally rides each paragraph's own markup - the fixture proves decks carry lnSpc/spcBef/spcAft that PowerPoint honors and we used to ignore wholesale (slide-2 90% single, slide-3 explicit Single+zero before/after)
+                            frag = bullet(para) + para_bits(para)
+                            if lhstyle: frag = '<span style="%s">%s</span>' % (lhstyle, frag)   # one inline span wraps exactly this paragraph's content - the <br>-joined flow computes that line box from the declaration inside it
+                            if sb: parbits.append(sb)   # space-before strut joins through the same break machinery as empty paragraphs - one author-sized void, nothing fabricated
+                            parbits.append(frag)
+                            if sa: parbits.append(sa)
+                        else:   # blank paragraph = real gap line restored per his explicit ask after the drop experiment - miniature caps at the unsized-run default so ONE source paragraph reads as exactly one line on the card, zoom keeps true author endParaRPr sizes
+                            ep_sz = None
+                            for c2 in para._p:
+                                if c2.tag.split("}")[-1] == "endParaRPr" and c2.get("sz"): ep_sz = int(c2.get("sz")) / 100.0
+                            strut_sz = min(ep_sz, 18.0) if (not full and ep_sz) else (ep_sz or 18.0)
+                            parbits.append(run2("\u200b", {"size": strut_sz}))   # zero-width space gives the empty span real inline content so its cqw-sized line box actually renders in every browser - a bare empty span produces no boxes at all and would collapse the gap to slot-base px again
+                    body = "<br>".join(parbits)   # no collapse here any more - a doubled break is intentional spacing from consecutive empty paragraphs
+            except Exception:                         # picture / chart / connector shapes raise on .text_frame - nothing to read there, skip honestly like before
+                return None
+            if not has_ink: return None               # inkless shapes (all-empty-paragraph textboxes, empty tables) contribute nothing to the slide box - struts alone don't count
+            style = pos + bg or ("line-height:%s" % lh)   # flow-fallback shapes get the same explicit single-lead inline - they carry no position string to ride on
+            return '<div style="%s">%s</div>' % (style, body)
+
+        def walk(shapes):   # GroupShape exposes .shapes - recursing keeps grouped text visible like ungrouped; a group's own offset is ignored (rough position covers it)
+            out = []
+            for sh in shapes:
+                sub = getattr(sh, "shapes", None)
+                if sub is not None:
+                    out.extend(walk(sub))
+                    continue
+                b = shape_block(sh)
+                if b is not None:
+                    out.append(b)
+            return out
+
+        sblocks = []   # one complete slide markup string each; BOTH views are the same proportional canvas miniature, so small/big geometry matches line-for-line
+        for n, slide in enumerate(slides, 1):
+            if len(sblocks) >= HARD_CAP: break   # cheap insurance against a monster deck - the tail slice below still applies
+            bgc = ""
+            try:   # solid slide backgrounds carry through (dark decks); theme/image backgrounds skip honestly
+                rgb = slide.background.fill.fore_color.rgb
+                if rgb is not None: bgc += "background:#%s;" % str(rgb)
+            except Exception: pass
+            parts = []
+            try:
+                parts = walk(slide.shapes)
+            except Exception as e:              # one unreadable slide must not kill the rest of the deck listing
+                sblocks.append('<div><div class="tx">%s</div></div>' % esc("slide unreadable (%s)" % e))
+                continue
+            sblocks.append('<div><div class="offsep">Slide %d of %d</div>' % (n, total)
+                           + '<div class="sldbox" style="%sposition:relative;width:100%%;aspect-ratio:%s;container-type:inline-size;">%s</div></div>'
+                           % (bgc, AR if full else AR_TALL, "".join(parts)))   # miniature canvas renders 50% TALLER than the true slide ratio - his explicit request for this probe: same width, same fonts, more vertical room so clipped entries surface; zoom keeps the authentic aspect
+        if sblocks:
+            if full:   # zoom ships every slide unclipped - HARD_CAP in finish() guards monster decks
+                blocks.extend(sblocks)
+            else:      # small card = first slide only + honest count tail (his "(1st slide only)" contract). He rejected the MEGA flow-text experiment: the miniature look IS the wanted aesthetic, and with blank paragraphs now ZWSP-strut spans at their true endParaRPr size via cqw (instead of fixed slot-base px voids), source-intended gaps stay faithful AND total content falls below each shape box's height:% clip - so the previously missing micro lines fit back in without inflating anything
+                blocks.append(sblocks[0])
+                if len(sblocks) > 1: blocks.append('<div class="offmore">… %d more slides - double-click for the full deck</div>' % (len(sblocks) - 1))
+
+        return finish()   # the old text-only pass returned right here before any ODF code; without it a loaded deck fell straight into the zip reader below and died on the missing content.xml
+    # .odt/.ods/.odp: pure stdlib - typography lives in styles.xml as named/auto style entries, so build that map first;
+    # content.xml only ever references it by name. A malformed or missing styles.xml degrades to plain unstyled text,
+    # never to a failed listing.
+    TEXTNS   = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+    STYLENS  = "urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+    FONONS   = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+    TABLENS  = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+    OFFICENS = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    try:
+        with zipfile.ZipFile(real) as z:
+            content = ET.fromstring(z.read("content.xml"))
+            styles_raw = z.read("styles.xml") if "styles.xml" in set(z.namelist()) else b""   # a minimal ODF writer can omit styles.xml entirely
+    except Exception as e:
+        return "unreadable odf (%s) - download below" % esc(e)
+
+    def parse_style_entry(el):   # shared by both style sources - returns (own font props dict, parent style name or "") for one <style:style>/<style:auto-style> element
+        props = {}
+        tp = el.find("{%s}text-properties" % STYLENS)
+        if tp is not None:
+            mfs = re.match(r"^([\d.]+)\s*pt$", (tp.get("{%s}font-size" % FONONS) or "").strip())   # ODF lengths like "24pt" - only pt renders here, cm/in skipped silently
+            if mfs: props["size"] = float(mfs.group(1))
+            fnm = (tp.get("{%s}font-name" % STYLENS) or tp.get("{%s}font-family" % FONONS) or "").strip()   # LibreOffice writes style:font-name on text-properties; the fo:font-family fallback catches hand-rolled files
+            if fnm and fnm.lower() not in ("open", "none"): props["f"] = fnm   # "open"/"none" are ODF's no-font sentinels - inherit instead of faking one
+            fw = (tp.get("{%s}font-weight" % FONONS) or "").strip().lower()   # "bold", a number >= 600, or absent/normal
+            if fw == "bold" or (fw.isdigit() and int(fw) >= 600): props["b"] = True
+            fst = ((tp.get("{%s}font-style" % TEXTNS) or tp.get("{%s}font-style" % FONONS)) or "").strip().lower()   # spec quirk: font-style lives under the text namespace; a fallback read catches hand-rolled files
+            if fst in ("italic", "oblique"): props["i"] = True
+            col = (tp.get("{%s}color" % FONONS) or "").strip()    # "#RRGGBB" hex, an ODF colour name like "red", or absent -> inherit
+            if re.match(r"^#[0-9A-Fa-f]{6}$", col): props["c"] = col.lower()
+            elif re.match(r"^[A-Za-z]+$", col) and col not in ("inherit", "currentcolor", "transparent"): props["c"] = col.lower()   # a name css doesn't know the browser just drops - harmless
+            umode = (tp.get("{%s}underline-mode" % TEXTNS) or "").strip().lower()   # v2.7RC4: ODF underlines are this text-properties pair - text:underline-mode none/single/all plus an optional underline-style; a bare style without mode is the hand-rolled spelling, explicit none always wins
+            ustyle = (tp.get("{%s}underline-style" % TEXTNS) or "").strip().lower()
+            if umode != "none" and (umode in ("single", "all") or (not umode and ustyle not in ("", "none"))): props["u"] = True
+        bgp = el.find("{%s}table-cell-properties" % STYLENS)   # v2.7RC4 cell fill: LibreOffice writes style:background-color on table-cell-properties, hand-rolled files may spell it fo:-namespaced - either hex literal is a paintable solid background (gradient/hatch <style:background> children skip honestly like non-solid xlsx patterns do)
+        if bgp is not None:
+            bgc = (bgp.get("{%s}background-color" % STYLENS) or bgp.get("{%s}background-color" % FONONS) or "").strip()
+            if re.match(r"^#[0-9A-Fa-f]{6}$", bgc): props["bg"] = bgc.lower()
+        pp = el.find("{%s}paragraph-properties" % STYLENS)   # paragraph spacing lives here on the same style element - absent on character styles and most minimal writers, harmless either way
+        if pp is not None:
+            for key, attr in (("mt", "margin-top"), ("mb", "margin-bottom")):    # resolve()'s dict merge carries them down the chain exactly like size/b/i/c do
+                ml = (pp.get("{%s}%s" % (FONONS, attr)) or "").strip()
+                mmg = re.match(r"^(-?[\d.]+)\s*(pt|cm|mm|pc|in)$", ml)   # ODF length units - percent and named lengths skipped honestly like cm/in font sizes are
+                if mmg:
+                    v = float(mmg.group(1)) * {"pt": 1.0, "cm": 28.3465, "mm": 2.83465, "pc": 12.0, "in": 72.0}[mmg.group(2)]
+                    if v > 0: props[key] = round(v, 2)
+        tcp = el.find("{%s}table-cell-properties" % STYLENS)   # spreadsheet cell borders - LibreOffice writes either per-side fo:border-* attributes OR one CSS-style shorthand (fo:border="thin solid #000000"); both arrive FLAT so resolve()'s plain dict merge inherits side-by-side correctly instead of a child's partial edge set clobbering its parent's
+        if tcp is not None:
+            sh = (tcp.get("{%s}border" % FONONS) or "").strip()   # the shorthand only fills sides no per-side attribute already owns - explicit fo:border-top beats fo:border exactly like css specificity does
+            for key, attr in (("bt", "border-top"), ("br", "border-right"), ("bb", "border-bottom"), ("bl", "border-left")):
+                v = (tcp.get("{%s}%s" % (FONONS, attr)) or "").strip() or sh
+                if v and v not in ("none", "hidden"): props[key] = v
+        return props, (el.get("{%s}parent-style-name" % STYLENS) or "")
+
+    def parse_list_style(el):    # one <text:list-style> -> [(level, bullet_char_or_None, number_format_or_None, start_value), ...] sorted by level; None marker means a numbered entry
+        lv = []
+        for c in list(el):
+            ln = c.tag.split("}")[-1]
+            if ln == "list-level-style-bullet":
+                ch = (c.get("{%s}bullet-char" % TEXTNS) or "").strip()
+                if not ch:    # some writers carry the marker as a <text:bullet-text> element instead of the attribute
+                    bt = c.find("{%s}bullet-text" % TEXTNS)
+                    ch = "".join(bt.itertext()).strip() if bt is not None else ""
+                lv.append((int(c.get("{%s}level" % TEXTNS) or 1), ch or "•", None, 1))
+            elif ln == "list-level-style-number":
+                nf_el = c.find("{%s}number-format" % TEXTNS)
+                nf = ("".join(nf_el.itertext()).strip() if nf_el is not None else "")   # empty number-format still means a plain integer marker - no invented punctuation
+                lv.append((int(c.get("{%s}level" % TEXTNS) or 1), None, nf, int(c.get("{%s}start-value" % TEXTNS) or 1)))
+        lv.sort(key=lambda x: x[0])
+        return lv
+
+    # Document-scoped auto-styles live in content.xml's own <office:automatic-styles> section (LibreOffice writes them there),
+    # while Word exports keep named + automatic styles in styles.xml - a resolver that only sees one of the two silently loses
+    # half the document's sizing, which is exactly how headings came back smaller than body text. Content.xml entries win a
+    # name collision (document scope over template scope per ODF), font-face declarations carry names too but no text props.
+    STYLE_CHAIN = {}   # style name -> (own font props dict, parent style name or "")
+    LIST_STYLES = {}   # list-style name -> sorted level table - same first-found-wins merge across both files
+    cauto = content.find("{%s}automatic-styles" % OFFICENS)   # direct child of office:document-content per spec; a minimal writer may omit it entirely
+    for root in (cauto, ET.fromstring(styles_raw) if styles_raw else None):
+        if root is None: continue
+        try:
+            for el in root.iter():
+                ln = el.tag.split("}")[-1]
+                nm = el.get("{%s}name" % STYLENS) or ""   # text:list-style names sit under style:name too - one namespace covers all three element kinds
+                if not nm: continue
+                if ln == "list-style":
+                    if nm not in LIST_STYLES:
+                        LIST_STYLES[nm] = parse_list_style(el)
+                elif ln in ("style", "auto-style"):
+                    if nm not in STYLE_CHAIN:
+                        STYLE_CHAIN[nm] = parse_style_entry(el)
+        except Exception: pass   # a broken styles section degrades its own entries to unstyled text - the listing still ships honestly
+
+    def resolve(name):
+        merged, seen, cur = {}, set(), name
+        chain = []
+        while cur and cur not in seen:      # seen-set makes a circular parent reference terminate - hand-edited ODF files exist
+            seen.add(cur)
+            entry = STYLE_CHAIN.get(cur)
+            if entry is None:
+                break
+            chain.append(entry[0])
+            cur = entry[1]
+        for props in reversed(chain):       # deepest parent first, so a child's explicit values always win over an inherited one
+            merged.update(props)
+        return merged
+
+    def odf_inner(el):
+        plain = "".join(el.itertext()).strip()   # same empty-paragraph filter the old text-only pass used
+        if not plain:
+            return ""
+        base = resolve(el.get("{%s}style-name" % TEXTNS) or "")
+
+        def collect(node, m):
+            out = []
+            t = node.text or ""
+            if t and (t.strip() or " " in t):   # keep inter-word spacing runs, drop pure whitespace nodes
+                out.append(run_span(t, m))
+            for child in list(node):
+                cm = {**m, **resolve(child.get("{%s}style-name" % TEXTNS) or "")} if child.tag.endswith("}span") else m   # a span's style nests OVER its enclosing paragraph's resolution
+                out.append(collect(child, cm))
+                tail = child.tail or ""          # tail text belongs to THIS element's context and renders right after the child
+                if tail and (tail.strip() or " " in tail):
+                    out.append(run_span(tail, m))
+            return "".join(out)
+
+        h = collect(el, base)
+        mst = ""    # data-driven paragraph margins from the style chain (the template's Heading 12pt/6pt separation) - zero emits no inline override since css default is already 0
+        if base.get("mt"): mst += "margin-top:%gpt;" % base["mt"]
+        if base.get("mb"): mst += "margin-bottom:%gpt;" % base["mb"]
+        mattr = ' style="%s"' % mst if mst else ""
+        if el.tag.endswith("}h") and "size" not in base:
+            return '<div class="tx offh"%s>%s</div>' % (mattr, h)   # minimal-template headings carry no font-size anywhere - keep them visibly heading-sized via css
+        return '<div class="tx"%s>%s</div>' % (mattr, h)
+
+    if ext == ".ods":   # v2.7RC3b parity with the xlsx preview: a real <table> whose cells carry the file's OWN borders - fo:border-* on style:table-cell-properties in per-side OR css-shorthand form, same weight buckets as renderExcel's EDGE map; only the FIRST spreadsheet table ships (xlsx contract), covered cells are skipped so colspan/rowspan come from their origin, and number-columns-repeated expansion is capped by column budget like it used to be
+        def ods_edge_css(raw):   # "thin solid #000000" / "2pt dashed red" -> inline css fragment or "" - named widths and pt/cm/mm numbers both bucket into the 1/2/3px scale renderExcel uses, so both spreadsheet formats read identically on a card
+            m = re.match(r"^\s*(?:(hair|thin|slim|medium|thick)|([\d.]+)\s*(pt|cm|mm|pc|in))?\s*([a-zA-Z]+)\s+(\S+)?\s*$", raw or "")
+            if not m: return ""
+            named = m.group(1)
+            px = {"hair": 0.5, "thin": 1.0, "slim": 1.0, "medium": 2.0, "thick": 3.0}.get(named) if named else (float(m.group(2)) * {"pt": 4.0 / 3, "cm": 28.3465, "mm": 2.83465, "pc": 16.0, "in": 96.0}[m.group(3)]) if m.group(2) else 1.0
+            style = m.group(4).lower()
+            if style not in ("solid", "dashed", "dotted", "double"): return ""   # groove/ridge & friends have no card-scale equivalent - honest lineless beats a faked one
+            cssw = "4px double" if style == "double" else "%dpx %s" % (max(1, min(3, int(round(px)))), style)
+            colr = (m.group(5) or "").strip().lower()
+            if not colr or colr in ("black", "#000000", "auto"): return cssw + " currentColor"   # parity with renderExcel's edgeCSS - black ink rides the theme's own text colour on both polarities
+            if re.match(r"^#[0-9A-Fa-f]{6}$", colr) or re.match(r"^[A-Za-z]+$", colr): return cssw + " " + colr   # explicit file hues stay literal, same rule as xlsx borders
+            return cssw + " currentColor"   # an unresolvable palette token still draws - theme ink rather than a silent drop
+        body = content.find("{%s}body" % OFFICENS)
+        sheet = None
+        if body is not None:
+            sp = body.find("{%s}spreadsheet" % OFFICENS)
+            if sp is not None:
+                for ch in list(sp):
+                    if ch.tag.endswith("}table"):   # first table:table child only - the same "first sheet" contract renderExcel keeps
+                        sheet = ch; break
+        if sheet is not None:
+            MAXC = 40 if not full else 200   # zoom lifts the row budget (HARD_CAP in finish() guards monsters) but never a card's column count - one trailing empty cell claims number-columns-repeated="16384" on its own
+            covered = set()                   # (row, col) inside any multi-cell span except its origin - the same bookkeeping renderExcel's JS map does for xlsx merges
+            out = ['<table class="odsgrid">']
+            nrows = 0; capped = False
+            rows = []   # ODF may wrap rows inside <table:table-header-rows> / <table:table-body-rows> containers - a direct-child-only walk would drop the title row (lekar's "Potvrzení o návštěvě lékaře" lives there) and break every border line after it
+            for ch in list(sheet):
+                if ch.tag.endswith("}table-row"): rows.append(ch)
+                elif any(r.tag.endswith("}table-row") for r in list(ch)): rows.extend(r for r in list(ch) if r.tag.endswith("}table-row"))   # one container level deep is all ODF ships
+            for tr in rows:
+                if not full and nrows >= 200: capped = True; break   # small-card row budget - the honest tail below says exactly what is missing
+                nrows += 1
+                col = 0; out.append("<tr>"); rowmark = len(out)   # each table-row opens its own <tr> - an earlier draft closed </tr> without ever opening one, browser tolerance papered over that with implicit trs and cells leaking between rows
+                span_covered_row = False   # every slot of this row is owned by a previous row's rowspan (only covered placeholders consumed) - such a row must stay <tr></tr>: an nbsp pad there would mint a phantom column right of the frame
+                def paints(c3):   # will this table-cell emit anything visible at all? text or any border edge counts; the tail guard below decides which bare fillers still owe their &nbsp; slot in document order
+                    if c3.tag.split("}")[-1] != "table-cell": return False
+                    for p in c3:
+                        if p.tag.endswith("}p") and "".join(p.itertext()).strip(): return True
+                    st2 = resolve(c3.get("{%s}style-name" % TABLENS) or "")
+                    return any(ods_edge_css(st2.get(k, "")) for k in ("bt", "br", "bb", "bl"))
+                cells_l = list(tr); tail = [False] * len(cells_l)   # tail[j]: some cell strictly after position j still paints a <td>. Bare filler BEFORE meaningful content must emit an &nbsp; slot or document order drags every following rail one column left (lekar's right frame fell apart from row 6 down exactly like this); trailing filler beyond the last painted cell keeps its width-free skip so LO's 16384-repeat tails never stretch rows to MAXC
+                acc = False
+                for j in range(len(cells_l) - 1, -1, -1):
+                    tail[j] = acc
+                    if paints(cells_l[j]): acc = True
+                for ci, cell in enumerate(cells_l):
+                    ln2 = cell.tag.split("}")[-1]
+                    if ln2 == "covered-table-cell":   # placeholder inside a horizontal span - it owns no <td> of its own, but its XML slot still advances the column walk exactly as far as the origin's colspan paints; skipping without advancing drifted every following cell onto covered-set coordinates and made them vanish (lekar's title died precisely here)
+                        col += min(int(cell.get("{%s}number-columns-repeated" % TABLENS, "1") or 1), MAXC - col); span_covered_row = True; continue
+                    if ln2 != "table-cell" or col >= MAXC:   # a column clip stays silent - the xlsx contract caps every sheet at this width; only a genuine row-budget cut earns the honest tail below
+                        break
+                    rep = min(int(cell.get("{%s}number-columns-repeated" % TABLENS, "1") or 1), MAXC - col)
+                    csp = int(cell.get("{%s}number-columns-spanned" % TABLENS) or 0)   # ODF leaves the attribute absent for unspanned cells (default 1); a present-but-empty value must not crash int()
+                    rsp = int(cell.get("{%s}number-rows-spanned" % TABLENS) or 0)
+                    ptexts = [esc(t) for t in ("".join(p.itertext()).strip() for p in cell if p.tag.endswith("}p")) if t.strip()]   # plain escaped paragraphs, xlsx cells render no styled runs either
+                    txt = "<br>".join(ptexts)
+                    stl_parts = []
+                    st = resolve(cell.get("{%s}style-name" % TABLENS) or "")   # table-cell declares its style with table:style-name - the TABLE namespace, not style: like text:p does; a wrong ns here would silently drop every border and font prop on the sheet
+                    for key, pre in (("bt", "border-top:"), ("br", "border-right:"), ("bb", "border-bottom:"), ("bl", "border-left:")):
+                        frag = ods_edge_css(st.get(key, ""))
+                        if frag: stl_parts.append(pre + frag)
+                    if st.get("b"): stl_parts.append("font-weight:bold")   # v2.7RC4 text-style parity with the xlsx preview - same size/b/i/u/c flags parse_style_entry already fills for odt runs, emitted here so borders and typography share one inline style per cell without colliding
+                    if st.get("i"): stl_parts.append("font-style:italic")
+                    if st.get("u"): stl_parts.append("text-decoration:underline")
+                    sz = st.get("size")
+                    if sz: stl_parts.append("font-size:%dpx" % max(6, min(40, round(sz * 10 / 11))))   # the file's own pt scaled to the compact card grid exactly like renderExcel does - a default-sized cell lands on ~the inherited grid size untouched
+                    c2 = st.get("c")
+                    if c2 and c2 != "#000000": stl_parts.append("color:" + c2)   # black ink and missing palette inherit the theme text colour like border edges do; explicit file hues stay literal on every theme
+                    bg2 = st.get("bg")
+                    if bg2:
+                        stl_parts.append("background:" + bg2)   # v2.7RC4: a real file fill paints literally - even black, exactly like the xlsx solid-fill rule
+                        if not c2 or c2 == "#000000": stl_parts.append("color:#000000")   # painted fill with missing/black ink forces the document's own original default black literal, so a dark theme's inverted auto-ink can never sit unreadable over a bright fill - identical rule to the xlsx branch
+                    stl = ";".join(stl_parts) + (";" if stl_parts else "")
+                    has_edges = any(st.get(k) for k in ("bt", "br", "bb", "bl"))
+                    bare = not ptexts and not has_edges   # a visible line alone makes an empty-text cell worth emitting even at row-end (the frame's closing edge lives there); font-only styling does NOT claim card width - LO's 16384-repeat tails inherit default fonts through their parent style chain, and counting those as painted stretched every row to MAXC the moment styles became font-aware
+                    while rep > 0 and col < MAXC:
+                        if (nrows, col) in covered:   # a previous row's rowspan owns this grid slot - consumes width but paints nothing of its own
+                            span_covered_row = True; rep -= 1; col += 1; continue
+                        if bare and not tail[ci]:   # trailing filler beyond the last painted cell stays width-free (the LO 16384-repeat tails must never stretch rows to MAXC)
+                            rep -= 1; col += 1; continue
+                        attrs = ""
+                        if csp > 1 or rsp > 1:
+                            for rr2 in range(rsp):
+                                for cc2 in range(csp):
+                                    if rr2 or cc2: covered.add((nrows + rr2, col + cc2))
+                            if csp > 1: attrs += ' colspan="%d"' % min(csp, MAXC - col)
+                            if rsp > 1 and (full or nrows + rsp <= 200): attrs += ' rowspan="%d"' % rsp
+                        out.append("<td%s%s>%s</td>" % (attrs, ' style="%s"' % stl if stl else "", txt or "&nbsp;"))   # a bare filler that guards document order keeps its slot as &nbsp; - the browser places cells in emission order, so skipping one mid-row drags every following border rail one column left
+                        rep -= 1; col += 1
+                if len(out) == rowmark and not span_covered_row:   # a genuinely blank source row still earns one &nbsp; slot so the empty line keeps its height like in Excel/LibreOffice instead of collapsing to zero and fusing the neighbours together - but a row fully owned by rowspans stays an empty <tr>, or that pad td would mint a phantom column right of every frame
+                    out.append("<td>&nbsp;</td>")
+                out.append("</tr>")
+            out.append("</table>")
+            frag = "".join(out)   # ONE joined block to finish()'s row budget - element soup would count every tag as a separate "row" and the shared 20-row cut would sever the table mid-stream with an alien tail
+            if capped and not full:   # only a genuine ROW-budget cut says something is missing - double-click re-fetches with office=1&full=1 which lifts that budget
+                frag += '<div class="offmore">… sheet continues - double-click for the full table</div>'
+            blocks.append(frag)
+    elif ext == ".odp":  # slide-scoped walk: each presentation:slide subtree gets its own separator, same look as the pptx one
+        body = content.find("{%s}body" % OFFICENS)
+        pres = None
+        if body is not None:
+            for child in list(body):
+                if child.tag.split("}")[-1] == "presentation":
+                    pres = child
+                    break
+        slide_els = [c for c in list(pres) if c.tag.split("}")[-1] == "slide"] if pres is not None else []   # notes/slides-master siblings excluded by the localname filter
+        if slide_els:
+            total = max(len(slide_els), 1)
+            for n, s_el in enumerate(slide_els, 1):
+                blocks.append('<div class="offsep">Slide %d of %d</div>' % (n, total))
+                for el in s_el.iter():
+                    if el.tag.split("}")[-1] in ("p", "h"):
+                        b = odf_inner(el)
+                        if b: blocks.append(b)   # p/h never nest in ODF - a flat subtree walk visits each exactly once
+        else:          # nonstandard body layout -> the honest superset fallback below still gets every paragraph out
+            for el in content.iter():
+                if el.tag.split("}")[-1] in ("p", "h"):
+                    b = odf_inner(el)
+                    if b: blocks.append(b)
+    else:  # .odt - structural walk instead of the old flat iter: text:list items get their real marker + indentation,
+        # while frames/sections/text-boxes keep exactly the superset paragraph coverage the flat pass had
+        counts = {}   # numbering counters keyed by nesting depth; an item resets every deeper counter before it increments its own (standard ODF reset rule)
+        def li_marker(levels, depth):
+            if not levels:
+                return "•"   # a list whose style definition never resolved still keeps an honest bullet and its indentation
+            use = max((e for e in levels if e[0] <= depth), key=lambda x: x[0], default=levels[-1])
+            ch, nf, sv = use[1], use[2], use[3]
+            if ch is not None:
+                return ch   # a literal marker wins; LibreOffice writes num-suffix boilerplate on bullet entries that never renders visually - ignored on purpose
+            for k in [k for k in counts if k > depth]: del counts[k]
+            val = counts.get(depth, sv - 1) + 1   # first item at this depth starts from the level's start-value (usually 1)
+            counts[depth] = val
+            return re.sub(r"%\d+", lambda m: str(val), nf) if nf else str(val)
+        def walk_item(item, levels, depth):   # one text:list-item at nesting level `depth` (1 = top-level list item)
+            spans, nested = [], []
+            for sub in list(item):
+                sln = sub.tag.split("}")[-1]
+                if sln in ("p", "h"):
+                    b = odf_inner(sub)   # multi-paragraph items flatten to one row with <br> between them - the card preview is a listing, not a typesetter
+                    if b and b.startswith('<div class="tx'): spans.append(re.sub(r'^<div [^>]*>', "", b)[:-6])   # strips exactly our own opening tag - with or without a data-driven margin style; an offh heading inside an item still degrades to plain text honestly rather than faking nested block markup
+                elif sln == "list": nested.append(sub)
+            if spans:
+                blocks.append('<div class="tx" style="padding-left:%sem"><span class="offb">%s</span>%s</div>' % (depth * 1.2, esc(li_marker(levels, depth)), "<br>".join(spans)))
+            for nl in nested: odt_walk(nl, depth)   # the walk's list dispatch adds +1 itself when it reaches those items
+        def odt_walk(node, depth):   # node = a text:list element OR any block-level container; depth = enclosing nesting (0 outside any list)
+            if node.tag.split("}")[-1] == "list":
+                levels = LIST_STYLES.get(node.get("{%s}style-name" % TEXTNS) or "", [])
+                for item in (c for c in list(node) if c.tag.split("}")[-1] == "list-item"):
+                    walk_item(item, levels, depth + 1)
+            else:
+                for ch in list(node):
+                    ln = ch.tag.split("}")[-1]
+                    if ln == "list": odt_walk(ch, depth)   # pass through - the dispatch above adds +1 exactly once per list boundary
+                    elif ln in ("p", "h"):
+                        b = odf_inner(ch)
+                        if b: blocks.append(b)
+                    else: odt_walk(ch, depth)   # text containers / frames / sections - list nesting unchanged
+        body = content.find("{%s}body" % OFFICENS)
+        odt_walk(body if body is not None else content, 0)
+
+    return finish()   # shared tail for the ODF branches - identical capping behaviour to the pptx path above
 
 
 def _archive_listing(real: str, name: str, full: bool = False):
@@ -2324,7 +2910,8 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     const zslot = clone.querySelector(".preview-slot");
     if (zslot) {
       const t = zslot.dataset.type || "";
-      narrow = (t === "pdf" || t === "office" || t === "archive" || t === "markdown" || t === "rtf")   // v2.6rc2: rtf joins the doc-width variant like its pdf/office siblings
+      const isDeck = /\.pptx(\?|$)/i.test(zslot.getAttribute("data-url") || "");   // v2.7RC1: .pptx decks are fixed-aspect canvas content like images - they stretch wide or their miniature geometry collapses to unreadable micro-text; odt/ods/odp office_text stays a narrow document
+      narrow = (t === "pdf" || t === "office" || (t === "office_text" && !isDeck) || t === "archive" || t === "markdown" || t === "rtf")   // v2.7RC1 tier A: formatted office previews are documents - they reflow to the nav-bar width like their docx siblings, never wide
         || (t === "text" && ((zslot.querySelector("pre")?.textContent || "").split("\n").every((l) => l.length <= 80)));
     } else if (clone.querySelector("img.preview, .attach-img")) narrow = false;   // v2.6rc2: image attachments carry no preview-slot - their picture IS the content, so gif/bmp etc. always zoom wide
     wrap.className = "tb-zoom-wrap" + (narrow ? " tb-zoom-narrow" : "");
@@ -2356,7 +2943,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       const iw = Math.max(0, zslot.clientWidth - parseFloat(sps.paddingLeft || 0) - parseFloat(sps.paddingRight || 0));
       if (tt === "text" || tt === "archive") {
         zslot.style.setProperty("--tb-zs-fs", Math.max(10, Math.floor(iw / 48)) + "px");   // mono advance 0.6em -> 80ch == 48em of width; floor() = never overflow
-      } else if (tt === "office" || tt === "markdown") {
+      } else if (tt === "office" || tt === "markdown" || tt === "office_text") {
         zslot.style.setProperty("--tb-zs-fs", Math.max(13, Math.floor(iw / 40)) + "px");   /* v2.6rc2: proportional body text ~0.5em advance -> /40; docx/odt reflow to the slot width (no bitmap to stretch), so a bigger reading size is the right fix - floor() keeps embedded <pre>/tables from overflowing */
       }
     }
@@ -2386,7 +2973,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     wrap.style.transition = "none";
     wrap.style.transform = `translate(${r.left - w.left}px, ${r.top - w.top}px) scale(${Math.max(r.width / w.width, 1e-6)}, ${Math.max(r.height / w.height, 1e-6)})`;
     wrap.style.pointerEvents = "none";                 // no dblclick may fire mid-flight
-    zoomed = { wrap: wrap, clone: clone, selBtn: selBtn };
+    zoomed = { wrap: wrap, clone: clone, selBtn: selBtn, srcSlot: zslot ? src.querySelector(".preview-slot") : null };   /* v2.7RC1 proportional-zoom anchor: the live small-card slot defines the layout identity office_text scales from */
     requestAnimationFrame(() => {                      // two frames: the start pose must commit first
       requestAnimationFrame(() => {
         wrap.style.transition = "transform 150ms ease-out";   // quick, per spec
@@ -2412,6 +2999,31 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
         (async () => {                                              // fail soft: a broken re-render must not kill the zoom view
           try { slot.innerHTML = ""; await rr(slot); } catch (e) { console.warn("zoom canvas re-render failed:", url, e); }
         })();
+        continue;
+      }
+      if (t === "office_text") {   // v2.7RC1 tier A: the formatted fragment re-fetch lifts the card's 20-row budget - the zoom view shows the whole deck/document
+        (async () => {
+          try {
+            const r2 = await fetch(url + (url.includes("?") ? "&" : "?") + "office=1&full=1");   // its own hard safety cap stays server-side inside, like archive's does
+            if (!r2.ok) throw new Error("listing HTTP " + r2.status);
+            slot.innerHTML = "";
+            const d = document.createElement("div");
+            d.className = "officerich";
+            d.innerHTML = await r2.text();   // server-escaped fragment - safe by construction
+            /* v2.7RC1 final office_text zoom contract (user-verified iterations): NO transform scaling at all - wide pptx decks stretch to the full slot width through sldbox's own width:100% + container-type:inline-size (cqw fonts scale proportionally with zero blur), narrow ODT documents reflow and word-wrap at the card edge. The old sw-fixed layout + scale(k) miniature inflated a 400px deck to ~2.2x frame height on wide viewports - that was the scrollbar-running-past-the-document bug */
+            slot.appendChild(d);   // plain flow: the fragment's own sldbox/aspect-ratio/cqw machinery owns every dimension from here on
+          } catch (e) { console.warn("zoom full-content failed:", url, e); }   // fail soft: the card's trimmed preview stays visible
+        })();
+        continue;
+      }
+      if (t === "excel") {   // v2.7RC4e: the picker is BIG CARD ONLY - small cards keep their drag-friendly plain table; read the source slot's stashed closure (cloneNode strips properties, srcEl survives through shared IIFE scope) and build a live select above the sheet-1 table
+        const XS = srcEl ? srcEl.querySelector(".preview-slot") : null;
+        const X = XS && XS.__tbXls;
+        if (X && X.names.length > 1) {   // one-sheet workbooks keep the cloned static table as-is - no chrome where there is nothing to pick
+          const escS = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+          slot.innerHTML = '<select class="xlsheetpick">' + X.names.map((n, i) => '<option value="' + i + '"' + (i === 0 ? " selected" : "") + ">" + escS(n) + "</option>").join("") + '</select><div class="xlsheetbody">' + X.sheetHtml(0) + "</div>";   // the workbook's own SheetNames escaped verbatim, sheet 1 rendered up front through the same closure that built it on the small card - identical caps and styling by construction
+          slot.querySelector(".xlsheetpick").onchange = function() { slot.querySelector(".xlsheetbody").innerHTML = X.sheetHtml(parseInt(this.value, 10) || 0); };   // body-only rebuild - the select survives its own re-render untouched so this handler never detaches; no fetch, no parse, nothing to wipe empty
+        }
         continue;
       }
       if (!(t === "text" || t === "archive")) continue;
@@ -2499,7 +3111,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (document.body.classList.contains("tb-drag-active")) return;   // an in-flight drag owns the mouse
     const t = e.target;
     if (!t || !t.closest) return;
-    if (t.closest("a, button, video, audio")) return;                 // interactive content keeps its own dblclicks - html preview frames forward their interior via the spliced copy's postMessage glue
+    if (t.closest("a, button, select, video, audio")) return;         // v2.7RC4d: +select - the excel sheet picker is interactive content too, a dblclick on it switches sheets and must not close the zoom
     const big = t.closest(".tb-zoom-wrap");
     if (big) { if (selOn) return; close(); return; }               // v2.6rc3: selection mode ON -> dblclicks in this card select words instead of closing it
     const card = t.closest(".tilt");
@@ -2626,12 +3238,224 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     var r = await fetch(slot.dataset.url);                // text/markdown - plain fetch is enough
     capBlocks(slot, window.marked.parse(await r.text()));
   }
-  async function renderExcel(slot) {                      // v2.5.x: .xlsx -> SheetJS table (first sheet only)
-    await loadLib("/libs/xlsx.full.min.js");              // UMD exposes window.XLSX
-    var r = await fetch(slot.dataset.url);                // /files/ sets the real Content-Type
-    var wb = window.XLSX.read(await r.arrayBuffer(), { type: "array" });
+  async function zipPartText(buf, want) {             // v2.7RC3b: pull one named part out of an xlsx zip via central directory + DecompressionStream - pure browser APIs; null when the part is absent or unreadable (caller degrades to lineless rather than failing the card)
+    var view = new DataView(buf), u8 = new Uint8Array(buf);
+    var eocd = -1;                                    // end-of-central-directory record: the zip spec allows a comment tail of up to 0xFFFF bytes, so scan back that far from the end
+    for (var p = buf.byteLength - 22; p >= Math.max(0, buf.byteLength - 65558); p--)
+      if (view.getUint32(p, true) === 0x06054b50) { eocd = p; break; }
+    if (eocd < 0) return null;
+    var n = view.getUint16(eocd + 10, true), off = view.getUint32(eocd + 16, true);   // zip stores every field little-endian - a missing flag reads the bytes reversed and walks into garbage offsets
+    for (var i = 0; i < n && off >= 0 && off + 4 <= buf.byteLength && view.getUint32(off, true) === 0x02014b50; i++) {
+      var nameLen = view.getUint16(off + 28, true), extraLen = view.getUint16(off + 30, true), comLen = view.getUint16(off + 32, true);
+      var method = view.getUint16(off + 10, true), clen = view.getUint32(off + 20, true), lOff = view.getUint32(off + 42, true);   // central dir: compression method, compressed size, local-header offset
+      var name = new TextDecoder("utf-8").decode(u8.subarray(off + 46, off + 46 + nameLen));
+      if (name === want) {
+        var ln = view.getUint16(lOff + 26, true), le = view.getUint16(lOff + 28, true);   // local header carries its own lengths - the data starts only after them
+        var dStart = lOff + 30 + ln + le;
+        if (method === 0) return new TextDecoder("utf-8").decode(u8.subarray(dStart, dStart + clen));   // stored: raw bytes already
+        if (method !== 8) return null;                                              // deflate is the only other method xlsx actually uses in practice
+        try {
+          var rs = new Response(new Blob([u8.slice(dStart, dStart + clen)]).stream().pipeThrough(new DecompressionStream("deflate-raw")));
+          return await rs.text();
+        } catch (e) { return null; }
+      }
+      off += 46 + nameLen + extraLen + comLen;
+    }
+    return null;
+  }
+  async function xlsxBordersFromZip(buf) {           // v2.7RC4f multi-sheet styling: SheetJS CE never fills border edges (its wb.Styles.Borders stays all {}) and fonts ride the same gap, so the preview parses xl/styles.xml AND every worksheet part itself - zero new deps; any failure yields empty maps per sheet, i.e. a lineless unstyled table instead of a broken one
+    if (!("DecompressionStream" in window)) return { b: [], f: [] };   // v2.7RC4f contract change: returns {b: per-sheet border maps by ref, f: per-sheet font maps by ref} indexed in workbook sheet order
+    var stylesXml = await zipPartText(buf, "xl/styles.xml");
+    if (!stylesXml) return { b: [], f: [] };
+    var doc = new DOMParser().parseFromString(stylesXml, "application/xml");
+    function colOf(edgeEl) {                         // the <color> child of a border edge: ARGB hex when rgb is present (edgeCSS strips alpha), black for Excel's auto marker and legacy palette index 64, null otherwise -> neutral grey downstream
+      var cs = edgeEl.getElementsByTagNameNS("*", "color");
+      if (!cs.length) return null;
+      var c0 = cs[0], rgb = c0.getAttribute("rgb") || "";
+      if (/^[0-9a-fA-F]{8}$/.test(rgb)) return { rgb: rgb };
+      if (c0.hasAttribute("auto") || c0.getAttribute("indexed") === "64") return { rgb: "FF000000" };
+      return null;                                   // theme colours have no resolvable palette on the client - honest fallback below
+    }
+    function flagOn(el, name) {                      // v2.7RC4: CT_BooleanProperty semantics shared by <b>/<i>/<u>/<strike> - bare element presence means ON unless val spells 0/false/none explicitly (<u val="none"> is the only spelling that turns underline off when present)
+      var fe = el.getElementsByTagNameNS("*", name);
+      if (!fe.length) return false;
+      var v = fe[0].getAttribute("val");
+      if (v == null) return true;
+      return !(v === "0" || /false/i.test(v) || v === "none");
+    }
+    var fonts = [];                                   // v2.7RC4: <fonts> index order IS the fontId contract in styles.xml - b/i/u/strike flags, sz in pt, colour child resolved by the same colOf borders use
+    var fontEls = doc.getElementsByTagNameNS("*", "font");
+    for (var fi2 = 0; fi2 < fontEls.length; fi2++) {
+      var fe2 = fontEls[fi2], szEl = fe2.getElementsByTagNameNS("*", "sz");
+      fonts.push({ w: flagOn(fe2, "b"), i: flagOn(fe2, "i"), u: flagOn(fe2, "u"), st: flagOn(fe2, "strike"), sz: (szEl.length && szEl[0].getAttribute("val")) ? parseFloat(szEl[0].getAttribute("val")) : 0, col: colOf(fe2) });
+    }
+    var fills = [];                                   // v2.7RC4 cell fill colours: <fills> index order IS the fillId contract; patternType solid paints fgColor (bgColor is the pattern backdrop - ignored for solid), every other pattern stays honestly unpainted
+    var DEFAULT_INDEXED = ["00000000", "00FFFFFF", "00FF0000", "0000FF00", "000000FF", "00FFFF00", "00FF00FF", "0000FFFF", "00000000", "00FFFFFF", "00FF0000", "0000FF00", "000000FF", "00FFFF00", "00FF00FF", "0000FFFF", "00800000", "00008000", "00000080", "00808000", "00800080", "00008080", "00C0C0C0", "00808080", "009999FF", "00993366", "00FFFFCC", "00CCFFFF", "00660066", "00FF8080", "000066CC", "00CCCCFF", "00000080", "00FF00FF", "00FFFF00", "0000FFFF", "00800080", "00800000", "00008080", "000000FF", "0000CCFF", "00CCFFFF", "00CCFFCC", "00FFFF99", "0099CCFF", "00FF99CC", "00CC99FF", "00FFCC99", "003366FF", "0033CCCC", "0099CC00", "00FFCC00", "00FF9900", "00FF6600", "00666699", "00969696", "00003366", "00339966", "00003300", "00333300", "00993300", "00993366", "00333399", "00333333"];   // the built-in 64-entry indexed palette Excel uses when workbook.xml carries no custom <colors> part - openpyxl's COLOR_INDEX verbatim; alpha byte is a legacy convention (slice(2) below yields plain #RRGGBB)
+    function localName(t) { return String(t).replace(/^[^:]+:/, "").toLowerCase(); }
+    var fillEls = doc.getElementsByTagNameNS("*", "fill");
+    for (var fli = 0; fli < fillEls.length; fli++) {
+      var pf = fillEls[fli].getElementsByTagNameNS("*", "patternFill"), pfg = null;
+      if (pf.length && pf[0].getAttribute("patternType") === "solid")
+        for (var pci = 0; pci < pf[0].childNodes.length; pci++) {   // OOXML fills carry <fgColor>/<bgColor> elements - local name fgColor, NOT a <color> child like border edges do, so colOf can't be reused here
+          var fce = pf[0].childNodes[pci];
+          if (fce.nodeType === 1 && localName(fce.tagName) === "fgcolor") {
+            var frgb = fce.getAttribute("rgb") || "";
+            if (/^[0-9a-fA-F]{8}$/.test(frgb)) pfg = { rgb: frgb };   // explicit ARGB literal paints straight
+            else if (pfg === null) {                                  // no rgb: indexed="N" resolves through the built-in table when the workbook defines no custom palette - idx13 is classic highlight yellow, which is exactly why these files' highlights vanished before; theme/auto still have no client-side value and stay honestly unpainted
+              var fidx = parseInt(fce.getAttribute("indexed") || "", 10);
+              if (fidx >= 0 && fidx < DEFAULT_INDEXED.length) pfg = { rgb: DEFAULT_INDEXED[fidx] };
+            }
+          }
+        }
+      fills.push(pfg ? { rgb: pfg.rgb } : null);
+    }
+    function edgeOf(borderEl, side) {                // one side of a <border> element -> the same {style,color:{rgb}} shape SheetJS would emit for c.s.b, or null when that edge carries no line
+      var els = borderEl.getElementsByTagNameNS("*", side);
+      if (!els.length || !els[0].getAttribute("style")) return null;
+      return { style: els[0].getAttribute("style"), color: colOf(els[0]) };
+    }
+    var borders = [], bEls = doc.getElementsByTagNameNS("*", "border");   // index order IS the borderId contract in styles.xml
+    for (var bi = 0; bi < bEls.length; bi++) {
+      var be = {}, anyEdge = false, sides = ["left", "right", "top", "bottom"];
+      for (var si = 0; si < 4; si++) {
+        var e2 = edgeOf(bEls[bi], sides[si]);
+        if (e2) { be[sides[si][0]] = e2; anyEdge = true; }   // left->l right->r top->t bottom->b: the first letter is exactly that mapping
+      }
+      borders.push(anyEdge ? be : null);
+    }
+    var borderIds = [], fontIds = [], fillIds = [];             // worksheet s="n" indexes into <cellXfs> ONLY - cellStyleXf must not shift these indices; fontIds/fillIds ride the same walk v2.7RC4
+    var xfsEl = doc.getElementsByTagNameNS("*", "cellXfs");
+    if (xfsEl.length) {
+      for (var xi = 0; xi < xfsEl[0].childNodes.length; xi++) {
+        var xf = xfsEl[0].childNodes[xi];
+        borderIds.push((xf.nodeType === 1 && xf.getAttribute("borderId")) ? parseInt(xf.getAttribute("borderId"), 10) : 0);
+        fontIds.push((xf.nodeType === 1 && xf.getAttribute("fontId")) ? parseInt(xf.getAttribute("fontId"), 10) : 0);   // a missing fontId is the default font - index 0 by contract
+        fillIds.push((xf.nodeType === 1 && xf.getAttribute("fillId")) ? parseInt(xf.getAttribute("fillId"), 10) : 0);    // same walk, v2.7RC4 fills ride along
+      }
+    }
+    var wsPaths = [];                                       // v2.7RC4f: EVERY worksheet part in workbook order - styles.xml is workbook-wide, only the per-part cell->styleIndex maps differ; document order IS the SheetNames contract so si indexes straight through
+    var wbXml = await zipPartText(buf, "xl/workbook.xml");
+    if (wbXml) {
+      var wdoc = new DOMParser().parseFromString(wbXml, "application/xml");
+      var shEls = wdoc.getElementsByTagNameNS("*", "sheet"), relsDict = {};   // Id -> Target for the whole workbook in one pass - every sheet's r:id resolves through it
+      var relsXml = await zipPartText(buf, "xl/_rels/workbook.xml.rels");
+      if (relsXml) {
+        var rdoc = new DOMParser().parseFromString(relsXml, "application/xml");
+        for (var ri2 = 0; ri2 < rdoc.documentElement.childNodes.length; ri2++) {
+          var rel = rdoc.documentElement.childNodes[ri2];
+          if (rel.nodeType === 1 && rel.getAttribute("Id")) relsDict[rel.getAttribute("Id")] = String(rel.getAttribute("Target"));
+        }
+      }
+      for (var ai = 0; ai < shEls.length; ai++) {           // every <sheet r:id> in document order - exactly the order SheetJS hands back as SheetNames
+        var ridA = null, attrs = shEls[ai].attributes;
+        for (var au = 0; au < attrs.length; au++) if (/^r$/i.test(attrs[au].prefix)) { ridA = attrs[au].value; break; }   // the 'r' prefix is workbook.xml's relationships namespace
+        var tgt = ridA ? relsDict[ridA] : null;
+        if (!tgt) continue;                                 // an unresolvable r:id skips that sheet honestly - its map slot stays empty and content still renders via SheetJS values
+        if (tgt.charAt(0) === "/") tgt = tgt.slice(1);
+        wsPaths.push(/^xl\//.test(tgt) ? tgt : "xl/" + tgt);   // targets are relative to the workbook.xml part's folder (xl/) unless absolute already
+      }
+    }
+    function walkSheet(wsd) {                                // one worksheet DOM -> its own {b,f} pair through the shared workbook-wide style tables above; identical logic for every part, nothing here knows which sheet it is
+      var map = {}, fmap = {}, cEls = wsd.getElementsByTagNameNS("*", "c");   // every <c r=".." s="n"> - empty self-closing cells included (style without value still carries borders AND fonts)
+      for (var ci = 0; ci < cEls.length; ci++) {
+        var refAttr = cEls[ci].getAttribute("r"), sIdx = parseInt(cEls[ci].getAttribute("s") || "0", 10);
+        if (!refAttr) continue;
+        var bid = borderIds[sIdx], fid2 = fontIds[sIdx];
+        var beRef = (typeof bid === "number" && borders[bid]) ? borders[bid] : null;   // out-of-range style index on a malformed file -> no border rather than an exception
+        if (beRef) map[refAttr] = beRef;                              // only cells that actually carry a line enter the map - everything else stays lineless by construction
+        var fo = fonts[fid2], fil = fills[fillIds[sIdx]];   // a fill alone puts the ref in the font map - background is the only style it needs there
+        if ((fo && (fo.w || fo.i || fo.u || fo.st || fo.sz)) || fil) {
+          fmap[refAttr] = { w: !!(fo && fo.w), i: !!(fo && fo.i), u: !!(fo && fo.u), st: !!(fo && fo.st), sz: (fo && fo.sz) || 0, col: (fo && fo.col) || null, bg: fil || null };
+        }
+      }
+      return { b: map, f: fmap };
+    }
+    var mapsB = [], mapsF = [];                              // per-sheet border / font-fill maps - an unreadable part leaves just its slot empty, lineless degradation scoped to one sheet only
+    for (var wi = 0; wi < wsPaths.length; wi++) {
+      var oneXml = await zipPartText(buf, wsPaths[wi]);
+      if (!oneXml) { mapsB.push({}); mapsF.push({}); continue; }   // a single unreadable part must not kill the other sheets
+      var one = walkSheet(new DOMParser().parseFromString(oneXml, "application/xml"));
+      mapsB.push(one.b); mapsF.push(one.f);
+    }
+    return { b: mapsB, f: mapsF };
+  }
+  async function renderExcel(slot) {                      // v2.7RC3b: .xlsx -> SheetJS table, borders/fonts parsed from the zip parts ourselves - CE 0.20.3 never fills c.s.b (wb.Styles.Borders stays all {}), so xlsxBordersFromZip reads xl/styles.xml + EVERY worksheet part via DecompressionStream (v2.7RC4f multi-sheet styling); every declared edge draws with the file's own style and colour on every sheet, a borderless form like lekar_2015.xlsx-style stays lineless exactly as it looks in Excel
+    await loadLib("/libs/xlsx.full.min.js");              // UMD exposes window.XLSX - values + table structure only, borders never come from this build
+    var buf = await (await fetch(slot.dataset.url)).arrayBuffer();   // one awaited ArrayBuffer feeds both readers below - handing the un-awaited Promise to DataView would throw and kill the whole preview; /files/ carries the real Content-Type
+    var wb = window.XLSX.read(buf, { type: "array", cellStyles: true, raw: false });
+    var xmaps = await xlsxBordersFromZip(buf);                 // v2.7RC4f: per-SHEET arrays now - xmaps.b[si] / xmaps.f[si]; styles.xml is workbook-wide so every sheet resolves through the same shared tables; an empty slot degrades one sheet only, never a broken card
     if (!wb.SheetNames.length) throw new Error("workbook has no sheets");
-    capBlocks(slot, window.XLSX.utils.sheet_to_html(wb.Sheets[wb.SheetNames[0]], { header: "", footer: "" }));
+    var EDGE = {                                          // every OOXML borderStyle -> CSS width+style, the way Excel draws it on screen; unlisted styles stay lineless (never fake a line)
+      hair: "1px solid", thin: "1px solid", slim: "1px solid", medium: "2px solid", thick: "3px solid",
+      double: "4px double", dotted: "1px dotted", dashed: "1px dashed",   // dash-dot patterns have no CSS native - approximated by the nearest pattern family at the file's own weight
+      dashDot: "2px dashed", dashDotDot: "2px dotted", mediumDashed: "2px dashed",
+      mediumDashDot: "2px dashed", mediumDashDotDot: "2px dotted" };
+    function edgeCSS(e) {                                 // one SheetJS border side -> "" unless the style is a known line; colour rule: explicit non-black ARGB from the file stays literal on every theme, everything else (auto/index-64 ink and unresolvable colours) rides currentColor - light lines on dark themes, dark ones on light, zero theme sniffing
+      var css = (e && e.style) ? EDGE[e.style] : "";
+      if (!css) return "";
+      var h = (e.color && e.color.rgb) ? String(e.color.rgb) : "";
+      var col = h.length === 8 ? "#" + h.slice(2) : (h.length === 6 ? "#" + h : "");
+      if (!col || col === "#000000") return css + " currentColor";   // black ink and missing palette info follow the theme's own text colour - visible on both polarities by construction
+      return css + " " + col;                                  // explicit file colours keep their hue on every theme; width carries the file's own weight (hair reads thinner than medium, as in Excel)
+    }
+    var escX = function(t) { return String(t).replace(/[&<>"]/g, function(c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); };   // sheet text is data, never markup - above the picker so option labels escape before any push
+    function xlsSheetTable(si) {                          // v2.7RC4d: one worksheet -> table string. covered/spanOf are per-call locals or sheet 1's merge spans leak into whichever sheet renders next; bmap/fmaps stay sheet-1-only because the zip walker resolves one part, so later sheets degrade to content-only honestly
+      var ws = wb.Sheets[wb.SheetNames[si]];
+      var R = ws["!ref"] ? window.XLSX.utils.decode_range(ws["!ref"]) : null;
+      if (!R) return "<pre>(empty sheet)</pre>";          // an empty worksheet still earns its name in the picker, then one honest line here
+      var covered = {}, spanOf = {};                      // merge bookkeeping: every cell inside a multi-cell range except its top-left is skipped; the origin carries colspan/rowspan (the v2.7RC3 contract, now per-sheet)
+      (ws["!merges"] || []).forEach(function(mg) {
+        for (var mr = mg.s.r; mr <= mg.e.r; mr++)
+          for (var mc = mg.s.c; mc <= mg.e.c; mc++)
+            if (mr > mg.s.r || mc > mg.s.c) covered[mr + "," + mc] = true;
+        spanOf[mg.s.r + "," + mg.s.c] = [mg.e.c - mg.s.c + 1, mg.e.r - mg.s.r + 1];
+      });
+      var maxR = Math.min(R.e.r, R.s.r + 199), maxC = Math.min(R.e.c, R.s.c + 39);   // pathological !ref guard per sheet - a stray format can claim the whole grid; a capped table beats an unbounded string build
+      var out = ["<table>"];
+
+    for (var rr = R.s.r; rr <= maxR; rr++) {
+      out.push("<tr>");
+      for (var cc = R.s.c; cc <= maxC; cc++) {
+        if (covered[rr + "," + cc]) continue;
+        var ref = window.XLSX.utils.encode_cell({ r: rr, c: cc });   // v2.7RC3b: one address feeds both the SheetJS value lookup and our hand-parsed border map
+        var cell = ws[ref];
+        var txt = cell ? (cell.w != null ? cell.w : String(cell.v == null ? "" : cell.v)) : "";   // .w holds the formatted display text with raw:false
+        var stl = "", b = (xmaps.b[si] || {})[ref] || ((cell && cell.s) ? cell.s.b : null);   // v2.7RC4f: per-sheet map from the multi-part walk - no si gate and no cross-sheet ref collision possible by construction
+        if (b) {
+          var bt = edgeCSS(b.t); if (bt) stl += "border-top:" + bt + ";";
+          var brd = edgeCSS(b.r); if (brd) stl += "border-right:" + brd + ";";
+          var bb = edgeCSS(b.b); if (bb) stl += "border-bottom:" + bb + ";";
+          var bl = edgeCSS(b.l); if (bl) stl += "border-left:" + bl + ";";
+        }
+        var fm = (xmaps.f[si] || {})[ref];                     // v2.7RC4f: same per-sheet rule as borders above - fonts/fills now resolve for every worksheet part the walker parsed
+        if (fm) {
+          if (fm.w) stl += "font-weight:bold;";
+          if (fm.i) stl += "font-style:italic;";
+          var dec = [];
+          if (fm.u) dec.push("underline");
+          if (fm.st) dec.push("line-through");
+          if (dec.length) stl += "text-decoration:" + dec.join(" ") + ";";
+          if (fm.sz) stl += "font-size:" + Math.max(6, Math.min(40, Math.round(fm.sz * 10 / 11))) + "px;";   // card grid base is 10px for Excel's default 11pt - the file's own sizes keep their proportions on a compact scale, clamped so a pathological sz can't blow the layout
+          var fhex = (fm.col && fm.col.rgb) ? String(fm.col.rgb) : "";
+          var ink = /^[0-9a-fA-F]{8}$/.test(fhex) ? ("#" + fhex.slice(2).toLowerCase()) : "";   // explicit file colour normalised to #RRGGBB, "" when the palette is theme/auto/missing
+          if (ink && ink !== "#000000") stl += "color:" + ink + ";";   // explicit non-black file ink stays literal on every theme; black or missing palette follows the theme text colour - zero theme sniffing, except where a painted fill below demands the document's own original ink
+          var bhex = (fm.bg && fm.bg.rgb) ? String(fm.bg.rgb) : "";
+          if (/^[0-9a-fA-F]{8}$/.test(bhex)) {   // v2.7RC4 fill: unlike font ink, a true #000000 background IS painted literally - an author choosing black fill meant it; and on ANY painted fill the document's own original (black) ink stays literal too, so a dark theme's inverted auto-ink can never sit unreadable over a bright fill
+            stl += "background-color:#" + bhex.slice(2).toLowerCase() + ";";
+            if (!ink || ink === "#000000") stl += "color:#000000;";   // forced default-black literal, exactly what Excel itself renders there on every theme
+          }
+        }
+        var spn = spanOf[rr + "," + cc], attrs = "";
+        if (spn && (spn[0] > 1 || spn[1] > 1)) attrs = ' colspan="' + spn[0] + '" rowspan="' + spn[1] + '"';
+        out.push("<td" + attrs + (stl ? ' style="' + stl + '"' : "") + ">" + escX(txt) + "</td>");
+      }
+      out.push("</tr>");
+    }
+      if (maxR < R.e.r || maxC < R.e.c) out.push("<tr><td colspan=\"" + (maxC - R.s.c + 1) + "\">…</td></tr>");   // honest tail like every other capped preview
+      return out.join("");
+    }                                                      // end xlsSheetTable - renderExcel always paints sheet 1 here; the big-card picker (fillFullContent) re-uses this same closure via __tbXls
+    capBlocks(slot, xlsSheetTable(0));   // v2.7RC4e: small card is ALWAYS the plain sheet-1 table - no select ever sits in a drag-to-reorder card where the board's mousedown eats its open gesture (the "locked dropdown" he reported); the picker lives only on the zoomed big card
+    slot.__tbXls = { names: wb.SheetNames, sheetHtml: xlsSheetTable };   // v2.7RC4e: hand the zoom view what it needs without re-fetching or re-parsing - a closure stashed as a property on the LIVE source slot; cloneNode strips properties but fillFullContent reads them off srcEl through shared scope
   }
   function capBlocks(slot, html) {                        // ~20 block lines / ~800 chars + hint
     // v2.5.x: kill disallowed <img> refs in the SOURCE before DOM insertion - README.md's
@@ -2742,6 +3566,15 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     pre.textContent = lines.join("\n") + (lines.length ? "…" : "");
     slot.appendChild(pre);
   }
+  async function renderOfficeText(slot) {                // v2.7RC1 tier A: .pptx/.odt/.ods/.odp - a server-generated FORMATTED fragment
+    var r = await fetch(slot.dataset.url + (slot.dataset.url.includes("?") ? "&" : "?") + "office=1");   // not a line list anymore: positioned slide boxes + proportional cqw-sized spans; the row cap (one block per slide for pptx) is applied server-side (full=0 default)
+    if (!r.ok) throw new Error("listing HTTP " + r.status);
+    slot.innerHTML = "";
+    var d = document.createElement("div");
+    d.className = "officerich";
+    d.innerHTML = await r.text();   // server-escaped fragment - safe by construction, same trust boundary as every other preview render here
+    slot.appendChild(d);
+  }
   async function render(slot) {                           // dispatch on data-type, fail soft
     try {
       var t = slot.dataset.type;
@@ -2751,6 +3584,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "excel") await renderExcel(slot);
       else if (t === "rtf") await renderRtf(slot);
       else if (t === "wmf" || t === "ico" || t === "exe") renderGdiPreview(slot, t);
+      else if (t === "office_text") await renderOfficeText(slot);   // v2.7RC1: pptx + ODF text extract
       else if (t === "text") await renderText(slot);
       else if (t === "html") renderIframe(slot);
       else if (t === "media") renderMedia(slot);
@@ -3031,13 +3865,17 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
   white-space: pre; overflow: hidden; max-height: 348px; }   /* v2.6rc2: a bit smaller, still trim-only (no scrollbars anywhere on small cards) */
 /* markdown / docx previews share one slightly smaller font and a bottom cap - right side is
    clipped by the slot's own overflow rule above */
-.preview-slot[data-type="markdown"], .preview-slot[data-type="office"] { font-size: 11px;
+.preview-slot[data-type="markdown"], .preview-slot[data-type="office"],
+.preview-slot[data-type="office_text"] { font-size: 11px;   /* v2.7RC1 tier A: rich office spans ride their own true pt sizes - the slot base only styles plain runs */
   max-height: 420px; }
 /* xlsx preview: SheetJS renders a real <table> - compact grid, clipped on both sides like text */
 .preview-slot[data-type="excel"] { max-height: 420px; overflow: hidden; }
+.preview-slot[data-type="excel"] select.xlsheetpick { font-size: 11px; padding: 2px 4px; width: 100%; box-sizing: border-box; margin-bottom: 6px; }   /* v2.7RC4e sheet picker - BIG CARD ONLY (fillFullContent builds it there); theme ink inherited (no hardcoded colour) so both polarities stay clean */
 .preview-slot table { border-collapse: collapse; width: 100%; font-size: 10px; }
 .preview-slot th, .preview-slot td { border: 1px solid rgba(128,128,128,.35); padding: 2px 6px;
   text-align: left; }
+.preview-slot[data-type="excel"] th, .preview-slot[data-type="excel"] td { border: none; }   /* v2.7RC3: the uniform fake grid dies for spreadsheets - renderExcel's inline styles draw the file's OWN border style per declared edge (solid/dashed/dotted/double, hair..thick); a borderless form like lekar_2015.xlsx stays lineless exactly as it looks in Excel */
+.preview-slot table.odsgrid td, .preview-slot table.odsgrid th { border: none; }   /* v2.7RC3b: the ODS table ships through the office_text slot - same contract as excel slots, the server-built inline styles draw the file's OWN fo:border edges and the blanket grid stays dead underneath */
 /* pdf.js paints into a fixed-size canvas - centre it inside its padded slot so the visible gap
    stays equal on both sides even when fit-to-width leaves slack */
 .preview-slot[data-type="pdf"] canvas { display: block; margin: 0 auto;
@@ -3045,6 +3883,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 /* html files and media players fill the card width (gap from slot padding), capped vertically */
 .preview-slot iframe { width: 100%; height: 380px; border: none; display: block;
   overflow: hidden; }   /* v2.6rc2: html previews trim right+bottom exactly like pre - the zoom scope below re-enables scrolling */
+.preview-slot[data-type="html"] iframe { width: 200%; height: 760px; zoom: .5; }   /* v2.7RC1 small-card-only half-scale per his request (he later tried x.4 and explicitly reverted): declared box doubled, then zoomed back - the outer footprint stays exactly 100%x380px while the document inside renders at 50% in BOTH axes (proportional), showing a 2x-wide/2x-tall region trimmed right+bottom as before; big cards reset this below */
 .preview-slot video, .preview-slot audio { width: 100%; max-height: 320px;
   background: #000; border-radius: 4px; }
 /* v2.4.x: icon-type previews (.ico/.exe) centre the raster on both axes in the remaining
@@ -3066,7 +3905,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
    instead of blending into the wall-to-wall board behind it - comment must close BEFORE the next declaration, and the rule itself ends with } on the box-shadow line */
   box-shadow: 0 24px 64px rgba(0,0,0,.5), 0 4px 16px rgba(0,0,0,.35); }
 /* v2.6rc3: text-selection switch - pinned top-left of the WRAP (which no longer scrolls itself), big card only; inverted+pressed state flips colour so it reads in every theme skin */
-.tb-zoom-inner { width: 100%; height: 100%; overflow: auto; box-sizing: border-box; }   /* scroll owner moved here so the switch stays pinned while content scrolls */
+.tb-zoom-inner { width: 100%; height: 100%; overflow: auto; overscroll-behavior: contain; box-sizing: border-box; }   /* scroll owner moved here so the switch stays pinned while content scrolls - contain stops wheel events chaining to the board once this inner reaches its end (that chain used to scroll the small cards behind the big card past the last slide) */
 .tb-sel-btn { position: absolute; left: 8px; top: 8px; z-index: 5; width: 26px; height: 26px; padding: 0; margin: 0; box-sizing: border-box; display: flex; align-items: center; justify-content: center; cursor: pointer;
   color: #dbe4f0; background: rgba(15,20,32,.58); border: 1px solid rgba(128,140,160,.5); border-radius: 6px; }   /* v2.6rc3 fix (z-index: the universal .tilt:hover rule without !important still lifts the clone to z-index 3 over this chip - it must outrank that or it vanishes while hovered) + dark polarity = the original chip, byte-identical to what was already working */
 /* v2.6rc3 light themes: JS reads the sheet's own color-scheme at open() and tags the wrap with tb-sel-light - no CSS magic function involved at all */
@@ -3092,6 +3931,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
                                                         content through its corner slivers inside the wrap frame */
 .tb-zoom-wrap .preview-slot, .tb-zoom-wrap .preview-slot * { user-select: none; }   /* v2.6rc2 fix: the previous `text` re-enable still caught "outside text" pixels - a <pre>'s box spans full card width and its empty lines are single newline nodes across that whole line, so dblclick selected blank fragments; previews are display-only (copy = download button), selection is off entirely */
 .tb-zoom-wrap .preview-slot { max-height: none !important; overflow: auto; max-width: 100%; }   /* wide tree lines h-scroll INSIDE the slot; many lines -> wrap v-scrolls */
+.tb-zoom-wrap .preview-slot[data-type="office_text"] { overflow: visible; }   /* v2.7RC1: ALL office_text variants (wide decks + narrow ODT documents) hand scroll ownership to .tb-zoom-inner - the slot's own auto rendered a second vertical bar beside it on big cards */
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot { overflow-x: hidden; }        /* v2.6rc2: narrow variant = vertical scroll ONLY; oversized line ends clip at the card edge exactly like small cards do */
 /* v2.6rc2: image attachments in the big card - the span becomes block so a photo can't ride an inline baseline, and every raster fits the card width (height follows its own aspect) instead of overflowing it or staying stuck at its natural size */
 .tb-zoom-wrap .attach-img { display: block; margin: 0 auto; max-width: 100%; }
@@ -3102,9 +3942,18 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="text"] pre,
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="archive"] pre { font-size: var(--tb-zs-fs, 12px); }   /* v2.6rc2: measured in open() so a full 80-char line spans the card width exactly */
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="office"],
-.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="markdown"] { font-size: var(--tb-zs-fs, 14px); line-height: 1.5; }   /* v2.6rc2: mammoth/marked output is live DOM <p>/<h*> straight in the slot (no <pre>), so the size rides on the slot itself and cascades to headings/prose */
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="markdown"] { font-size: var(--tb-zs-fs, 14px); line-height: 1.5; }   /* docx/markdown keep the v2.6rc2 reading-size rule - office_text left this on purpose below */
+/* v2.7RC1 full-width contract for ODF (replaces the earlier proportional-transform rule): the big narrow card reflows the fragment at the slot's own width - runs keep their true pt sizes from the document, headings/margins stay data-driven inline, and text word-wraps at the right edge of the card. No font-size or line-height override here: it would diverge from what reads 100% correct on the small card */
+.tb-zoom-wrap .sldbox { overflow: hidden; }   /* zoom-only: an unclipped shape may now exceed its source box and must die at the slide canvas edge instead of painting over the next slide's separator (small cards keep their per-shape clip + visible flow tail) */
+.preview-slot[data-type="office_text"] .sldbox { line-height: 1.25; }   /* v2.7RC1 fix: shape text was inheriting the theme sheet's loose body line-height (up to double spacing) - explicit PowerPoint single-lead kills the doubled gaps AND stops inflated lines from overflowing their boxes into neighbours */
+.preview-slot[data-type="office_text"] .sldbox div, .preview-slot[data-type="office_text"] .trow { margin: 0; }   /* v2.7RC1: shape blocks and table rows are bare positioned divs that still carried the UA block margin - at miniature scale that rendered as doubled line spacing between every text group */
+.preview-slot[data-type="office_text"] .tx { margin: 0; }   /* v2.7RC1: body paragraphs flow tight like the template's Standard style - heading separation comes purely from data-driven inline margins, not a blanket css gap */
+.preview-slot[data-type="office_text"] .offh { font-weight: bold; font-size: 1.3em; }   /* minimal-template headings carry no font size anywhere - css keeps them visibly heading-sized, no hard-coded colour (theme-polarity safe) */
+.preview-slot[data-type="office_text"] .offb { margin-right: .45em; white-space: nowrap; }   /* ODT list marker glyph - colour inherited like every other tier A rule so dark/light themes both stay clean; indentation arrives as an inline padding-left from the server */
+.preview-slot[data-type="office_text"] .offsep { opacity: .55; font-size: .72em; letter-spacing: .08em; text-transform: uppercase; margin: .9em 0 .4em; }   /* slide separator - no borders or backgrounds so dark/light themes both stay clean */
+.preview-slot[data-type="office_text"] .offmore { opacity: .55; font-size: .9em; margin-top: .6em; }   /* the honest row-count tail, same visual weight as archive's ellipsis line */
 .tb-zoom-wrap .preview-more { display: none; }            /* the CSS backstop no longer clips here */
-.tb-zoom-wrap .preview-slot[data-type="html"] iframe { height: calc(100vh - 96px); overflow: auto; }   /* big card re-enables inner scrolling */
+.tb-zoom-wrap .preview-slot[data-type="html"] iframe { width: 100%; height: calc(100vh - 96px); zoom: 1; overflow: auto; }   /* big card keeps full document scale + re-enables inner scrolling */
 </style>
 <script>/* v2.1.x: last-resort pass - whatever ran earlier (IIFEs, poller, cache),
    the locked page must end up with only the login dialog + settings gear visible.
@@ -3643,6 +4492,16 @@ class Handler(BaseHTTPRequestHandler):
             # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z/.rar/.cab/.iso/.msi) OR _is_archive_name() - the name check still catches
             # split-volume parts like .zip.001 whose bare extension is not in the map, so both classifications stay in sync.
             qs = parse_qs(parsed.query)
+            if PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "office_text" and qs.get("office") == ["1"]:
+                # v2.7RC1 tier A: the preview slot loads a server-generated FORMATTED html fragment (span-level font size/
+                # bold/italic/color, slide separators), never raw binary; &full=1 lifts the 20-row card budget for the zoom view
+                try:
+                    office_html = _office_text_listing(real, name, full=(qs.get("full") == ["1"]))
+                except Exception as e:
+                    office_html = f"listing failed ({e}) - download below"
+                self._send(200, office_html.encode("utf-8"),
+                           {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"})
+                return
             if ((PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "archive" or _is_archive_name(name))
                     and qs.get("list") == ["1"]):  # v2.5 gate unchanged; &full=1 (v2.6rc2 zoom view) lifts the card's line budget
                 try:  # fail-soft: a listing problem degrades to a note, never a 404 the browser can't display
@@ -3685,7 +4544,10 @@ class Handler(BaseHTTPRequestHandler):
                     # parent posts {tbSel:boolean}, the glue mirrors it onto an <html> class (CSS flips user-select for every descendant), and while
                     # set BOTH event handlers go fully silent so native drag + dblclick-word selection work unimpeded; copies already loaded keep their old behaviour until reloaded.
                     style = (b"<style>*,::before,::after{user-select:none!important;-webkit-user-select:none!important}"
-                             b"html.tb-sel *,html.tb-sel ::before,html.tb-sel ::after{user-select:text!important;-webkit-user-select:text!important;cursor:text}</style>"
+                             b"html.tb-sel *,html.tb-sel ::before,html.tb-sel ::after{user-select:text!important;-webkit-user-select:text!important;cursor;text}"
+                    # v2.7RC1 preview anchoring: the card's half-scale viewport is a fixed narrow width, so fixed-size centred documents (mail tables align=center at 700-750px, flex-centred widget frames) would float in dead centreing bands - the top-left-corner contract of every other small-card preview instead says fill from x=0 and trim right. Anchoring lives INSIDE this wrapped copy only; plain downloads keep raw centred bytes.
+                             b"table[align='center']{margin-left:0!important;margin-right:auto!important}"
+                             b".viewport,[class*='viewport '],[class*=' viewport'],[class*='viewport$']{justify-content:flex-start!important}</style>"
                              b"<script>(function(){var last=0;window.addEventListener('message',function(ev){try{if(!ev.data||typeof ev.data!=='object')return;"
                      b"document.documentElement.classList.toggle('tb-sel',!!ev.data.tbSel)}catch(_){}});"
                      b"document.addEventListener('mousedown',function(e){"
