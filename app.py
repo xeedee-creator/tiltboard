@@ -201,8 +201,13 @@ PREVIEW_TYPES = {
     ".wmf": "wmf",   # v2.4.x: bare metafile / native icon / exe's first icon - GDI+ raster on server
     ".ico": "ico",
     ".exe": "exe",
-    ".txt": "text", ".log": "text", ".csv": "text", ".json": "text",
-    ".ini": "text", ".conf": "text", ".xml": "text", ".yaml": "text", ".yml": "text",
+    ".txt": "text", ".log": "text", ".csv": "text", ".ini": "text", ".conf": "text",   # plain-text family stays uncoloured by contract
+    ".c": "code", ".cc": "code", ".cpp": "code", ".cxx": "code", ".h": "code",   # v2.7RC6: Prism-highlighted source (renderCode) - .h rides the cpp grammar as its superset
+    ".cs": "code", ".vb": "code", ".vbs": "code", ".bas": "code", ".java": "code", ".js": "code",
+    ".json": "code", ".ps": "code", ".ps1": "code", ".py": "code", ".sql": "code",
+    ".xml": "code", ".yaml": "code", ".yml": "code",   # pulled OFF plain text so the zoom code branch re-fetches their full content
+     ".properties": "code", ".http": "code",   # v2.7RC6: grammars were already vendored in prism-tb.min.js, only the extension routes were missing - Java properties + raw HTTP request/response exchange
+    ".bat": "code", ".cmd": "code", ".sh": "code", ".bash": "code", ".toml": "code",
     ".html": "html", ".htm": "html",
     ".mp4": "media", ".webm": "media",
     ".ogg": "media", ".oga": "media", ".mp3": "media", ".wav": "media",
@@ -2912,7 +2917,8 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       const t = zslot.dataset.type || "";
       const isDeck = /\.pptx(\?|$)/i.test(zslot.getAttribute("data-url") || "");   // v2.7RC1: .pptx decks are fixed-aspect canvas content like images - they stretch wide or their miniature geometry collapses to unreadable micro-text; odt/ods/odp office_text stays a narrow document
       narrow = (t === "pdf" || t === "office" || (t === "office_text" && !isDeck) || t === "archive" || t === "markdown" || t === "rtf")   // v2.7RC1 tier A: formatted office previews are documents - they reflow to the nav-bar width like their docx siblings, never wide
-        || (t === "text" && ((zslot.querySelector("pre")?.textContent || "").split("\n").every((l) => l.length <= 80)));
+        || (t === "text" && ((zslot.querySelector("pre")?.textContent || "").split("\n").every((l) => l.length <= 80)))
+        || (t === "code" && ((zslot.querySelector("pre")?.textContent || "").split("\n").every((l) => l.length <= 80)));   // v2.7RC6: source with short lines reads like a document - narrow variant, same rule as text
     } else if (clone.querySelector("img.preview, .attach-img")) narrow = false;   // v2.6rc2: image attachments carry no preview-slot - their picture IS the content, so gif/bmp etc. always zoom wide
     wrap.className = "tb-zoom-wrap" + (narrow ? " tb-zoom-narrow" : "");
     // v2.6rc2: the narrow frame must hug the live nav-bar edges - .wrap padding differs per theme skin, so measure the real
@@ -2941,7 +2947,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (narrow && zslot) { const tt = zslot.dataset.type || "";
       const sps = getComputedStyle(zslot);
       const iw = Math.max(0, zslot.clientWidth - parseFloat(sps.paddingLeft || 0) - parseFloat(sps.paddingRight || 0));
-      if (tt === "text" || tt === "archive") {
+      if (tt === "text" || tt === "archive" || tt === "code") {   // v2.7RC6: source is monospace like the other pre-based previews - one full line spans the narrow card width exactly
         zslot.style.setProperty("--tb-zs-fs", Math.max(10, Math.floor(iw / 48)) + "px");   // mono advance 0.6em -> 80ch == 48em of width; floor() = never overflow
       } else if (tt === "office" || tt === "markdown" || tt === "office_text") {
         zslot.style.setProperty("--tb-zs-fs", Math.max(13, Math.floor(iw / 40)) + "px");   /* v2.6rc2: proportional body text ~0.5em advance -> /40; docx/odt reflow to the slot width (no bitmap to stretch), so a bigger reading size is the right fix - floor() keeps embedded <pre>/tables from overflowing */
@@ -3026,12 +3032,12 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
         }
         continue;
       }
-      if (!(t === "text" || t === "archive")) continue;
+      if (!(t === "text" || t === "archive" || t === "code" || t === "markdown")) continue;   // v2.7RC6 fix: code + markdown both hold raw source in <pre> and re-fetch the FULL file through the same Range path as plain text (md was never fetched here before - its big card stayed trimmed to ~20 lines, breaking the v2.6rc2 full-content contract)
       let pre = slot.querySelector("pre");
       (async () => {
         try {
           let text, note = "";
-          if (t === "text") {
+          if (t === "text" || t === "code" || t === "markdown") {
             // raw full file already streams from /files/<name>; the existing resume Range path slices it
             const r2 = await fetch(url, { headers: { Range: `bytes=0-${TEXT_CAP - 1}` } });
             if (!r2.ok && r2.status !== 206) throw new Error("HTTP " + r2.status);
@@ -3047,7 +3053,26 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
             text = await r2.text();
           }
           if (!pre) { pre = document.createElement("pre"); slot.textContent = ""; slot.appendChild(pre); }
-          pre.textContent = (text || "") + note;        // honest tail on truncation, same style as the card's ellipsis line
+          if (t === "code") {   // v2.7RC6 fix: rebuild the language-x markup with the FULL source, then re-highlight inline - highlightCode() is private to the preview IIFE and threw here silently before, which stripped colour from every big code card; code's grammar comes from the dataset stash renderCode set
+            pre = document.createElement("pre"); slot.textContent = "";
+            var zl = slot.dataset.lang || "";   // deliberately NO cross-scope codeLang() call - RC5 lesson; a soft-failed code render never sets dataset.lang, so its big card honestly degrades to plain uncoloured full text
+            if (zl) pre.className = "language-" + zl;
+            var zc = document.createElement("code"); if (zl) zc.className = "language-" + zl;
+            zc.textContent = (text || "") + note;         // honest tail on truncation, same style as the card's ellipsis line
+            pre.appendChild(zc); slot.appendChild(pre);
+            if (window.Prism && zc.textContent.length <= 307200) Prism.highlightElement(zc);   // inline guard replaces the cross-scope highlightCode call; window.Prism is guaranteed loaded by the small-card renderer that ran for exactly this slot - the cap leaves huge files as plain uncoloured <code> instead of freezing the tab
+          } else if (t === "markdown") {   // v2.7RC6b: big card renders the FULL markdown through marked again, same div.md-rendered hook the small card uses - its colour rules apply untouched at zoom size; window.marked is guaranteed loaded by renderMarkdown which ran for this slot earlier
+            if (!window.marked || typeof window.marked.parse !== "function") { pre.textContent = (text || "") + note; }   // soft-fail mirror of the small card: plain unrendered full text, nothing lost
+            else {
+              var mb = document.createElement("div");
+              mb.className = "md-rendered";
+              slot.textContent = ""; slot.appendChild(mb);
+              mb.innerHTML = window.marked.parse(text || "");   // note stays OUT of the parser - a truncation tail is UI text, not markdown
+              if (note) { var mt = document.createElement("div"); mt.className = "md-tail"; mt.textContent = note; mb.appendChild(mt); }
+            }
+          } else {
+            pre.textContent = (text || "") + note;
+          }
         } catch (e) { console.warn("zoom full-content failed:", url, e); }   // fail soft: trimmed preview stays visible
       })();
     }
@@ -3233,10 +3258,42 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     var res = await window.mammoth.convertToHtml({ arrayBuffer: await r.arrayBuffer() });
     capBlocks(slot, res.value);
   }
-  async function renderMarkdown(slot) {
-    await loadLib("/libs/marked.min.js");                 // v4 UMD exposes marked.parse
+  async function renderMarkdown(slot) {   // v2.7RC6b: back to RENDERED markdown through marked (pre-RC6 behaviour - his header/chapter font-size hierarchy survives exactly as approved before), the Prism raw-source swap is undone; colour now comes from CSS riding the SAME accent/ink contract Prism tokens use (see the .md-rendered block below) instead of a grammar pass, so size AND colour merge in one output. window.marked missing = soft-fail to plain unrendered text like every other renderer degrades
+    await loadLib("/libs/marked.min.js");
     var r = await fetch(slot.dataset.url);                // text/markdown - plain fetch is enough
-    capBlocks(slot, window.marked.parse(await r.text()));
+    slot.innerHTML = "";
+    if (!window.marked || typeof window.marked.parse !== "function") { var p0 = document.createElement("pre"); p0.textContent = (await r.text()) + "\u2026"; slot.appendChild(p0); return; }
+    var box = document.createElement("div");
+    box.className = "md-rendered";
+    box.innerHTML = window.marked.parse((await r.text()) || "");   // marked reads plain markdown text - same injection surface as the pre-RC6 renderer he already approved
+    slot.appendChild(box);
+  }
+  var CODE_EXT = { c:"c", cc:"cpp", cpp:"cpp", cxx:"cpp", h:"cpp", cs:"cs", vb:"vb", vbs:"vb", bas:"vb",
+                   java:"java", js:"javascript", json:"json", ps:"powershell", ps1:"powershell", py:"python", sql:"sql",
+                   xml:"markup", yaml:"yaml", yml:"yaml", bat:"batch", cmd:"batch", sh:"bash", bash:"bash",
+                   toml:"toml", properties:"properties", http:"http" };                          // v2.7RC6: extension -> Prism grammar id, mirrors the server's "code" map (sources in libs/prism-src/)
+  function codeLang(url) {                                // same pure ext sniff on both cards - no shared state needed across script scopes
+    var m = /\.([a-z0-9]+)(?:[?#].*)?$/i.exec(((url || "").split("/").pop() || ""));
+    return m ? CODE_EXT[m[1].toLowerCase()] : null;
+  }
+  function highlightCode(el) {                            // v2.7RC6: Prism on huge sources would freeze the tab - a plain uncoloured <code> beats a hung renderer (the ~300KB cap from FORMATS_RESEARCH §4)
+    if (!window.Prism || !el) return;
+    if ((el.textContent || "").length <= 307200) Prism.highlightElement(el);
+  }
+  async function renderCode(slot) {                       // script/config files - Prism-highlighted source, first ~20 lines on small cards exactly like renderText
+    var lang = codeLang(slot.dataset.url); if (!lang) return renderText(slot);   // unknown ext degrades to the plain-text path instead of failing the card
+    await loadLib("/libs/prism-tb.min.js");
+    slot.dataset.lang = lang;                              // v2.7RC6: survives cloneNode, so the zoom glue reads it without any cross-scope function call (the RC5 lesson)
+    var r = await fetch(slot.dataset.url);
+    var lines = (await r.text()).split(/\r?\n/).slice(0, 20);   // first ~20 lines only, like renderText
+    slot.innerHTML = "";
+    var pre = document.createElement("pre");
+    pre.className = "language-" + lang;
+    var code = document.createElement("code");
+    code.className = "language-" + lang;
+    code.textContent = lines.join("\n") + (lines.length ? "\u2026" : "");
+    pre.appendChild(code); slot.appendChild(pre);
+    highlightCode(code);
   }
   async function zipPartText(buf, want) {             // v2.7RC3b: pull one named part out of an xlsx zip via central directory + DecompressionStream - pure browser APIs; null when the part is absent or unreadable (caller degrades to lineless rather than failing the card)
     var view = new DataView(buf), u8 = new Uint8Array(buf);
@@ -3420,7 +3477,20 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
         var ref = window.XLSX.utils.encode_cell({ r: rr, c: cc });   // v2.7RC3b: one address feeds both the SheetJS value lookup and our hand-parsed border map
         var cell = ws[ref];
         var txt = cell ? (cell.w != null ? cell.w : String(cell.v == null ? "" : cell.v)) : "";   // .w holds the formatted display text with raw:false
-        var stl = "", b = (xmaps.b[si] || {})[ref] || ((cell && cell.s) ? cell.s.b : null);   // v2.7RC4f: per-sheet map from the multi-part walk - no si gate and no cross-sheet ref collision possible by construction
+        var spn = spanOf[rr + "," + cc], attrs = "";
+        if (spn && (spn[0] > 1 || spn[1] > 1)) attrs = ' colspan="' + spn[0] + '" rowspan="' + spn[1] + '"';
+        var stl = "", b;   // v2.7RC4g: merged origins draw the UNION of every member's edges - Excel keeps per-cell border definitions INSIDE a merge range and renders all of them as its perimeter; using only the origin cell's borders made writers that keep edge data on non-origin members (Návštěva_lékaře_2015.xlsx, D2:I4 merged with right=medium on I2-4) lose their outer lines, while consolidating writers like lekar_2015 happened to render fine
+        if (spn && (spn[0] > 1 || spn[1] > 1)) {
+          var bm = {}, hasB = false;
+          for (var mr2 = rr; mr2 < rr + spn[1]; mr2++)
+            for (var mc2 = cc; mc2 < cc + spn[0]; mc2++) {
+              var mb2 = (xmaps.b[si] || {})[window.XLSX.utils.encode_cell({ r: mr2, c: mc2 })];   // the per-sheet map covers styled EMPTY cells inside the merge too - they carry their edges with no value at all
+              if (mb2) { hasB = true; if (!bm.t && mb2.t) bm.t = mb2.t; if (!bm.r && mb2.r) bm.r = mb2.r; if (!bm.b && mb2.b) bm.b = mb2.b; if (!bm.l && mb2.l) bm.l = mb2.l; }   // first non-null per side wins: perimeter edges sit on exactly one ring of members, so any-member union IS Excel's drawn box
+            }
+          b = hasB ? bm : ((cell && cell.s) ? cell.s.b : null);
+        } else {
+          b = (xmaps.b[si] || {})[ref] || ((cell && cell.s) ? cell.s.b : null);   // v2.7RC4f: per-sheet map from the multi-part walk - no si gate and no cross-sheet ref collision possible by construction
+        }
         if (b) {
           var bt = edgeCSS(b.t); if (bt) stl += "border-top:" + bt + ";";
           var brd = edgeCSS(b.r); if (brd) stl += "border-right:" + brd + ";";
@@ -3445,9 +3515,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
             if (!ink || ink === "#000000") stl += "color:#000000;";   // forced default-black literal, exactly what Excel itself renders there on every theme
           }
         }
-        var spn = spanOf[rr + "," + cc], attrs = "";
-        if (spn && (spn[0] > 1 || spn[1] > 1)) attrs = ' colspan="' + spn[0] + '" rowspan="' + spn[1] + '"';
-        out.push("<td" + attrs + (stl ? ' style="' + stl + '"' : "") + ">" + escX(txt) + "</td>");
+        out.push("<td" + attrs + (stl ? ' style="' + stl + '"' : "") + ">" + escX(txt) + "</td>");   // spn/attrs resolved up top with the border union - one span lookup per cell, not two
       }
       out.push("</tr>");
     }
@@ -3586,6 +3654,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "wmf" || t === "ico" || t === "exe") renderGdiPreview(slot, t);
       else if (t === "office_text") await renderOfficeText(slot);   // v2.7RC1: pptx + ODF text extract
       else if (t === "text") await renderText(slot);
+      else if (t === "code") await renderCode(slot);   // v2.7RC6: Prism-highlighted source family
       else if (t === "html") renderIframe(slot);
       else if (t === "media") renderMedia(slot);
       else if (t === "archive") await renderArchive(slot);   // v2.5: server-generated listing
@@ -3868,6 +3937,31 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .preview-slot[data-type="markdown"], .preview-slot[data-type="office"],
 .preview-slot[data-type="office_text"] { font-size: 11px;   /* v2.7RC1 tier A: rich office spans ride their own true pt sizes - the slot base only styles plain runs */
   max-height: 420px; }
+/* v2.7RC6: Prism-highlighted source previews - small cards trim right+bottom through pre's existing rule, no scrollbars anywhere
+   .token colours ride each theme's OWN --tb-ink/--tb-accent so dark AND light stay readable without shipping a prism theme */
+/* v2.7RC6b: markdown renders as a DOCUMENT through marked again (pre-RC6 structure) - heading sizes come from UA defaults RELATIVE to the slot's inherited reading size, so the 11px small card / --tb-zs-fs zoom rule scales every level proportionally untouched; colour rides the SAME accent/ink contract Prism tokens use on source previews, merged in without any grammar pass */
+.preview-slot[data-type="markdown"] .md-rendered { font-size: inherit; line-height: 1.45; }
+.preview-slot[data-type="markdown"] .md-rendered h1,
+.preview-slot[data-type="markdown"] .md-rendered h2,
+.preview-slot[data-type="markdown"] .md-rendered h3,
+.preview-slot[data-type="markdown"] .md-rendered h4 { color: var(--tb-accent); font-weight: 600; }   /* headings take the accent like keyword/tag do on highlighted source - his "chapters in different sizes" contract stays, colour added */
+.preview-slot[data-type="markdown"] .md-rendered code { color: color-mix(in srgb, var(--tb-accent) 55%, var(--tb-ink)); background: none; font-size: .92em; }   /* inline code gets the string-tint without a background box that would clash with dark themes */
+.preview-slot[data-type="markdown"] .md-rendered blockquote { opacity: .7; font-style: italic; border-left: 2px solid var(--tb-accent); padding-left: .6em; margin-left: 0; }   /* quotes fade like comment tokens do on source - same .55-ish family, kept readable */
+.preview-slot[data-type="markdown"] .md-tail { opacity: .7; font-size: .9em; margin-top: .4em; }
+.preview-slot .token.comment, .preview-slot .token.prolog, .preview-slot .token.doctype,
+.preview-slot .token.cdata { color: var(--tb-ink); opacity: .55; font-style: italic; }
+.preview-slot .token.punctuation, .preview-slot .token.operator { color: inherit; opacity: .7; }
+.preview-slot .token.keyword, .preview-slot .token.tag, .preview-slot .token.atrule,
+.preview-slot .token.important { color: var(--tb-accent); font-weight: 600; }
+.preview-slot .token.string, .preview-slot .token.char, .preview-slot .token.attr-value,
+.preview-slot .token.url { color: var(--tb-ink); }
+.preview-slot .token.string, .preview-slot .token.char, .preview-slot .token.attr-value,
+.preview-slot .token.url { color: color-mix(in srgb, var(--tb-accent) 55%, var(--tb-ink)); }   /* modern browsers tint strings toward the accent; older ones keep the plain ink line above */
+.preview-slot .token.number, .preview-slot .token.boolean, .preview-slot .token.null,
+.preview-slot .token.constant, .preview-slot .token.symbol { color: inherit; font-weight: 600; }
+.preview-slot .token.function, .preview-slot .token.class-name, .preview-slot .token.builtin,
+.preview-slot .token.title { color: var(--tb-ink); text-decoration: underline;
+  text-underline-offset: 2px; }
 /* xlsx preview: SheetJS renders a real <table> - compact grid, clipped on both sides like text */
 .preview-slot[data-type="excel"] { max-height: 420px; overflow: hidden; }
 .preview-slot[data-type="excel"] select.xlsheetpick { font-size: 11px; padding: 2px 4px; width: 100%; box-sizing: border-box; margin-bottom: 6px; }   /* v2.7RC4e sheet picker - BIG CARD ONLY (fillFullContent builds it there); theme ink inherited (no hardcoded colour) so both polarities stay clean */
@@ -3940,7 +4034,8 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .tb-zoom-wrap .preview-slot[data-type="rtf"] canvas { display: block; margin: 0 auto; width: 100%; height: auto; }   /* v2.6rc2 fix: definite width, not just a max - rtfjs canvases narrower than the card stretched to fill it (slight upscale, aspect preserved) instead of floating centred in gaps */
 .tb-zoom-wrap .preview-slot pre { max-height: none; overflow: visible; }
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="text"] pre,
-.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="archive"] pre { font-size: var(--tb-zs-fs, 12px); }   /* v2.6rc2: measured in open() so a full 80-char line spans the card width exactly */
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="archive"] pre,
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="code"] pre { font-size: var(--tb-zs-fs, 12px); }   /* v2.6rc2/v2.7RC6: text+archive+source are all mono - measured in open() so a full 80-char line spans the narrow card width exactly */
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="office"],
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="markdown"] { font-size: var(--tb-zs-fs, 14px); line-height: 1.5; }   /* docx/markdown keep the v2.6rc2 reading-size rule - office_text left this on purpose below */
 /* v2.7RC1 full-width contract for ODF (replaces the earlier proportional-transform rule): the big narrow card reflows the fragment at the slot's own width - runs keep their true pt sizes from the document, headings/margins stay data-driven inline, and text word-wraps at the right edge of the card. No font-size or line-height override here: it would diverge from what reads 100% correct on the small card */
