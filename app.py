@@ -195,7 +195,7 @@ PREVIEW_TYPES = {
     # that mis-routing was silently broken before this fix.
     ".pptx": "office_text",
     ".odt": "office_text", ".ods": "office_text", ".odp": "office_text",
-    ".xlsx": "excel",
+    ".xlsx": "excel", ".xlsm": "excel",   # xlsm IS xlsx with one extra inert member (xl/vbaProject.bin) - identical OPC zip layout, every part our walkers pull is the same XML; macros are never opened so they stay dead bytes, safer than Excel itself
     ".md": "markdown", ".markdown": "markdown",
     ".rtf": "rtf",
     ".wmf": "wmf",   # v2.4.x: bare metafile / native icon / exe's first icon - GDI+ raster on server
@@ -205,7 +205,10 @@ PREVIEW_TYPES = {
     ".c": "code", ".cc": "code", ".cpp": "code", ".cxx": "code", ".h": "code",   # v2.7RC6: Prism-highlighted source (renderCode) - .h rides the cpp grammar as its superset
     ".cs": "code", ".vb": "code", ".vbs": "code", ".bas": "code", ".java": "code", ".js": "code",
     ".json": "code", ".ps": "code", ".ps1": "code", ".py": "code", ".sql": "code",
-    ".xml": "code", ".yaml": "code", ".yml": "code",   # pulled OFF plain text so the zoom code branch re-fetches their full content
+    ".xml": "code", ".xslt": "code", ".xsl": "code", ".xsd": "code",
+     ".rss": "code", ".atom": "code", ".config": "code", ".b2mml": "code",   # v2.7RC9: XML-dialect extensions - plain-text markup, ride .xml's path untouched (no new lib)
+     ".wsdl": "code", ".resx": "code",   # his '..' - WSDL and resx are XML too; some tools write binary .config which degrades to plain markup honestly
+    ".yaml": "code", ".yml": "code",   # pulled OFF plain text so the zoom code branch re-fetches their full content
      ".properties": "code", ".http": "code",   # v2.7RC6: grammars were already vendored in prism-tb.min.js, only the extension routes were missing - Java properties + raw HTTP request/response exchange
     ".bat": "code", ".cmd": "code", ".sh": "code", ".bash": "code", ".toml": "code",
     ".html": "html", ".htm": "html",
@@ -719,90 +722,116 @@ def _office_text_listing(real: str, name: str, full: bool = False):
             if re.match(r"^#[0-9A-Fa-f]{6}$", colr) or re.match(r"^[A-Za-z]+$", colr): return cssw + " " + colr   # explicit file hues stay literal, same rule as xlsx borders
             return cssw + " currentColor"   # an unresolvable palette token still draws - theme ink rather than a silent drop
         body = content.find("{%s}body" % OFFICENS)
-        sheet = None
+        sheets = []   # v2.7RC7 every <table:table> child of office:spreadsheet in document order - multi-sheet workbooks ship them as siblings, each carrying its LO display name on table:name; the old "first sheet" contract dies here because the picker below makes the choice explicit instead of silent
         if body is not None:
             sp = body.find("{%s}spreadsheet" % OFFICENS)
             if sp is not None:
                 for ch in list(sp):
-                    if ch.tag.endswith("}table"):   # first table:table child only - the same "first sheet" contract renderExcel keeps
-                        sheet = ch; break
-        if sheet is not None:
+                    if ch.tag.endswith("}table"): sheets.append(ch)
+        if sheets:
             MAXC = 40 if not full else 200   # zoom lifts the row budget (HARD_CAP in finish() guards monsters) but never a card's column count - one trailing empty cell claims number-columns-repeated="16384" on its own
-            covered = set()                   # (row, col) inside any multi-cell span except its origin - the same bookkeeping renderExcel's JS map does for xlsx merges
-            out = ['<table class="odsgrid">']
-            nrows = 0; capped = False
-            rows = []   # ODF may wrap rows inside <table:table-header-rows> / <table:table-body-rows> containers - a direct-child-only walk would drop the title row (lekar's "Potvrzení o návštěvě lékaře" lives there) and break every border line after it
-            for ch in list(sheet):
-                if ch.tag.endswith("}table-row"): rows.append(ch)
-                elif any(r.tag.endswith("}table-row") for r in list(ch)): rows.extend(r for r in list(ch) if r.tag.endswith("}table-row"))   # one container level deep is all ODF ships
-            for tr in rows:
-                if not full and nrows >= 200: capped = True; break   # small-card row budget - the honest tail below says exactly what is missing
-                nrows += 1
-                col = 0; out.append("<tr>"); rowmark = len(out)   # each table-row opens its own <tr> - an earlier draft closed </tr> without ever opening one, browser tolerance papered over that with implicit trs and cells leaking between rows
-                span_covered_row = False   # every slot of this row is owned by a previous row's rowspan (only covered placeholders consumed) - such a row must stay <tr></tr>: an nbsp pad there would mint a phantom column right of the frame
-                def paints(c3):   # will this table-cell emit anything visible at all? text or any border edge counts; the tail guard below decides which bare fillers still owe their &nbsp; slot in document order
+            def build_sheet(tbl):   # v2.7RC7 one table element -> (joined odsgrid html, capped); covered/out/nrows/capped/rows/leftcut are per-sheet locals so rowspan bookkeeping and the gutter prepass never bleed across sheets of a workbook
+                covered = set()                   # (row, col) inside any multi-cell span except its origin - the same bookkeeping renderExcel's JS map does for xlsx merges
+                out = ['<table class="odsgrid">']
+                nrows = 0; capped = False
+                rows = []   # ODF may wrap rows inside <table:table-header-rows> / <table:table-body-rows> containers - a direct-child-only walk would drop the title row (lekar's "Potvrzení o návštěvě lékaře" lives there) and break every border line after it
+                for ch in list(tbl):
+                    if ch.tag.endswith("}table-row"): rows.append(ch)
+                    elif any(r.tag.endswith("}table-row") for r in list(ch)): rows.extend(r for r in list(ch) if r.tag.endswith("}table-row"))   # one container level deep is all ODF ships
+                def paints(c3):   # will this table-cell emit anything visible at all? text or any border edge counts; the tail guard below decides which bare fillers still owe their &nbsp; slot in document order - lives inside build_sheet so the leftcut prepass can call it before any iteration runs, per sheet
                     if c3.tag.split("}")[-1] != "table-cell": return False
                     for p in c3:
                         if p.tag.endswith("}p") and "".join(p.itertext()).strip(): return True
                     st2 = resolve(c3.get("{%s}style-name" % TABLENS) or "")
                     return any(ods_edge_css(st2.get(k, "")) for k in ("bt", "br", "bb", "bl"))
-                cells_l = list(tr); tail = [False] * len(cells_l)   # tail[j]: some cell strictly after position j still paints a <td>. Bare filler BEFORE meaningful content must emit an &nbsp; slot or document order drags every following rail one column left (lekar's right frame fell apart from row 6 down exactly like this); trailing filler beyond the last painted cell keeps its width-free skip so LO's 16384-repeat tails never stretch rows to MAXC
-                acc = False
-                for j in range(len(cells_l) - 1, -1, -1):
-                    tail[j] = acc
-                    if paints(cells_l[j]): acc = True
-                for ci, cell in enumerate(cells_l):
-                    ln2 = cell.tag.split("}")[-1]
-                    if ln2 == "covered-table-cell":   # placeholder inside a horizontal span - it owns no <td> of its own, but its XML slot still advances the column walk exactly as far as the origin's colspan paints; skipping without advancing drifted every following cell onto covered-set coordinates and made them vanish (lekar's title died precisely here)
-                        col += min(int(cell.get("{%s}number-columns-repeated" % TABLENS, "1") or 1), MAXC - col); span_covered_row = True; continue
-                    if ln2 != "table-cell" or col >= MAXC:   # a column clip stays silent - the xlsx contract caps every sheet at this width; only a genuine row-budget cut earns the honest tail below
-                        break
-                    rep = min(int(cell.get("{%s}number-columns-repeated" % TABLENS, "1") or 1), MAXC - col)
-                    csp = int(cell.get("{%s}number-columns-spanned" % TABLENS) or 0)   # ODF leaves the attribute absent for unspanned cells (default 1); a present-but-empty value must not crash int()
-                    rsp = int(cell.get("{%s}number-rows-spanned" % TABLENS) or 0)
-                    ptexts = [esc(t) for t in ("".join(p.itertext()).strip() for p in cell if p.tag.endswith("}p")) if t.strip()]   # plain escaped paragraphs, xlsx cells render no styled runs either
-                    txt = "<br>".join(ptexts)
-                    stl_parts = []
-                    st = resolve(cell.get("{%s}style-name" % TABLENS) or "")   # table-cell declares its style with table:style-name - the TABLE namespace, not style: like text:p does; a wrong ns here would silently drop every border and font prop on the sheet
-                    for key, pre in (("bt", "border-top:"), ("br", "border-right:"), ("bb", "border-bottom:"), ("bl", "border-left:")):
-                        frag = ods_edge_css(st.get(key, ""))
-                        if frag: stl_parts.append(pre + frag)
-                    if st.get("b"): stl_parts.append("font-weight:bold")   # v2.7RC4 text-style parity with the xlsx preview - same size/b/i/u/c flags parse_style_entry already fills for odt runs, emitted here so borders and typography share one inline style per cell without colliding
-                    if st.get("i"): stl_parts.append("font-style:italic")
-                    if st.get("u"): stl_parts.append("text-decoration:underline")
-                    sz = st.get("size")
-                    if sz: stl_parts.append("font-size:%dpx" % max(6, min(40, round(sz * 10 / 11))))   # the file's own pt scaled to the compact card grid exactly like renderExcel does - a default-sized cell lands on ~the inherited grid size untouched
-                    c2 = st.get("c")
-                    if c2 and c2 != "#000000": stl_parts.append("color:" + c2)   # black ink and missing palette inherit the theme text colour like border edges do; explicit file hues stay literal on every theme
-                    bg2 = st.get("bg")
-                    if bg2:
-                        stl_parts.append("background:" + bg2)   # v2.7RC4: a real file fill paints literally - even black, exactly like the xlsx solid-fill rule
-                        if not c2 or c2 == "#000000": stl_parts.append("color:#000000")   # painted fill with missing/black ink forces the document's own original default black literal, so a dark theme's inverted auto-ink can never sit unreadable over a bright fill - identical rule to the xlsx branch
-                    stl = ";".join(stl_parts) + (";" if stl_parts else "")
-                    has_edges = any(st.get(k) for k in ("bt", "br", "bb", "bl"))
-                    bare = not ptexts and not has_edges   # a visible line alone makes an empty-text cell worth emitting even at row-end (the frame's closing edge lives there); font-only styling does NOT claim card width - LO's 16384-repeat tails inherit default fonts through their parent style chain, and counting those as painted stretched every row to MAXC the moment styles became font-aware
-                    while rep > 0 and col < MAXC:
-                        if (nrows, col) in covered:   # a previous row's rowspan owns this grid slot - consumes width but paints nothing of its own
-                            span_covered_row = True; rep -= 1; col += 1; continue
-                        if bare and not tail[ci]:   # trailing filler beyond the last painted cell stays width-free (the LO 16384-repeat tails must never stretch rows to MAXC)
-                            rep -= 1; col += 1; continue
-                        attrs = ""
-                        if csp > 1 or rsp > 1:
-                            for rr2 in range(rsp):
-                                for cc2 in range(csp):
-                                    if rr2 or cc2: covered.add((nrows + rr2, col + cc2))
-                            if csp > 1: attrs += ' colspan="%d"' % min(csp, MAXC - col)
-                            if rsp > 1 and (full or nrows + rsp <= 200): attrs += ' rowspan="%d"' % rsp
-                        out.append("<td%s%s>%s</td>" % (attrs, ' style="%s"' % stl if stl else "", txt or "&nbsp;"))   # a bare filler that guards document order keeps its slot as &nbsp; - the browser places cells in emission order, so skipping one mid-row drags every following border rail one column left
-                        rep -= 1; col += 1
-                if len(out) == rowmark and not span_covered_row:   # a genuinely blank source row still earns one &nbsp; slot so the empty line keeps its height like in Excel/LibreOffice instead of collapsing to zero and fusing the neighbours together - but a row fully owned by rowspans stays an empty <tr>, or that pad td would mint a phantom column right of every frame
-                    out.append("<td>&nbsp;</td>")
-                out.append("</tr>")
-            out.append("</table>")
-            frag = "".join(out)   # ONE joined block to finish()'s row budget - element soup would count every tag as a separate "row" and the shared 20-row cut would sever the table mid-stream with an alien tail
-            if capped and not full:   # only a genuine ROW-budget cut says something is missing - double-click re-fetches with office=1&full=1 which lifts that budget
-                frag += '<div class="offmore">… sheet continues - double-click for the full table</div>'
-            blocks.append(frag)
+                leftcut = MAXC   # v2.7RC4j - sentinel starts at the column cap: min() against 0 can never rise, and a painted-column candidate is always >= 1, so a zero init would silently disable the whole trim; only sheets that actually paint somewhere drop it below MAXC, bare filler strictly before leftcut then trims width-free like LO's trailing tails - test1-style content starting at B loses its phantom column A entirely instead of leaving an auto-layout gutter where xlsx's !ref origin simply never begins
+                for tr2 in rows:
+                    c3 = 0
+                    for cell2 in list(tr2):
+                        if cell2.tag.split("}")[-1] == "covered-table-cell":
+                            c3 += min(int(cell2.get("{%s}number-columns-repeated" % TABLENS, "1") or 1), MAXC - c3); continue
+                        if cell2.tag.split("}")[-1] != "table-cell" or c3 >= MAXC: break
+                        rep2 = int(cell2.get("{%s}number-columns-repeated" % TABLENS, "1") or 1)
+                        if paints(cell2): leftcut = min(leftcut, c3); break   # first painting cell of this row decides it; a fully bare/covered row contributes nothing
+                        c3 += min(rep2, MAXC - c3)
+                for tr in rows:
+                    if not full and nrows >= 200: capped = True; break   # small-card row budget - the honest tail below says exactly what is missing
+                    nrows += 1
+                    col = 0; out.append("<tr>"); rowmark = len(out)   # each table-row opens its own <tr> - an earlier draft closed </tr> without ever opening one, browser tolerance papered over that with implicit trs and cells leaking between rows
+                    span_covered_row = False   # every slot of this row is owned by a previous row's rowspan (only covered placeholders consumed) - such a row must stay <tr></tr>: an nbsp pad there would mint a phantom column right of the frame
+                    cells_l = list(tr); tail = [False] * len(cells_l)   # tail[j]: some cell strictly after position j still paints a <td>. Bare filler BEFORE meaningful content must emit an &nbsp; slot or document order drags every following rail one column left (lekar's right frame fell apart from row 6 down exactly like this); trailing filler beyond the last painted cell keeps its width-free skip so LO's 16384-repeat tails never stretch rows to MAXC
+                    acc = False
+                    for j in range(len(cells_l) - 1, -1, -1):
+                        tail[j] = acc
+                        if paints(cells_l[j]): acc = True
+                    for ci, cell in enumerate(cells_l):
+                        ln2 = cell.tag.split("}")[-1]
+                        if ln2 == "covered-table-cell":   # placeholder inside a horizontal span - it owns no <td> of its own, but its XML slot still advances the column walk exactly as far as the origin's colspan paints; skipping without advancing drifted every following cell onto covered-set coordinates and made them vanish (lekar's title died precisely here)
+                            col += min(int(cell.get("{%s}number-columns-repeated" % TABLENS, "1") or 1), MAXC - col); span_covered_row = True; continue
+                        if ln2 != "table-cell" or col >= MAXC:   # a column clip stays silent - the xlsx contract caps every sheet at this width; only a genuine row-budget cut earns the honest tail below
+                            break
+                        rep = min(int(cell.get("{%s}number-columns-repeated" % TABLENS, "1") or 1), MAXC - col)
+                        csp = int(cell.get("{%s}number-columns-spanned" % TABLENS) or 0)   # ODF leaves the attribute absent for unspanned cells (default 1); a present-but-empty value must not crash int()
+                        rsp = int(cell.get("{%s}number-rows-spanned" % TABLENS) or 0)
+                        ptexts = [esc(t) for t in ("".join(p.itertext()).strip() for p in cell if p.tag.endswith("}p")) if t.strip()]   # plain escaped paragraphs, xlsx cells render no styled runs either
+                        txt = "<br>".join(ptexts)
+                        stl_parts = []
+                        st = resolve(cell.get("{%s}style-name" % TABLENS) or "")   # table-cell declares its style with table:style-name - the TABLE namespace, not style: like text:p does; a wrong ns here would silently drop every border and font prop on the sheet
+                        for key, pre in (("bt", "border-top:"), ("br", "border-right:"), ("bb", "border-bottom:"), ("bl", "border-left:")):
+                            frag = ods_edge_css(st.get(key, ""))
+                            if frag: stl_parts.append(pre + frag)
+                        if st.get("b"): stl_parts.append("font-weight:bold")   # v2.7RC4 text-style parity with the xlsx preview - same size/b/i/u/c flags parse_style_entry already fills for odt runs, emitted here so borders and typography share one inline style per cell without colliding
+                        if st.get("i"): stl_parts.append("font-style:italic")
+                        if st.get("u"): stl_parts.append("text-decoration:underline")
+                        sz = st.get("size")
+                        if sz: stl_parts.append("font-size:%dpx" % max(6, min(40, round(sz * 10 / 11))))   # the file's own pt scaled to the compact card grid exactly like renderExcel does - a default-sized cell lands on ~the inherited grid size untouched
+                        c2 = st.get("c")
+                        if c2 and c2 != "#000000": stl_parts.append("color:" + c2)   # black ink and missing palette inherit the theme text colour like border edges do; explicit file hues stay literal on every theme
+                        bg2 = st.get("bg")
+                        if bg2:
+                            stl_parts.append("background:" + bg2)   # v2.7RC4: a real file fill paints literally - even black, exactly like the xlsx solid-fill rule
+                            if not c2 or c2 == "#000000": stl_parts.append("color:#000000")   # painted fill with missing/black ink forces the document's own original default black literal, so a dark theme's inverted auto-ink can never sit unreadable over a bright fill - identical rule to the xlsx branch
+                        stl = ";".join(stl_parts) + (";" if stl_parts else "")
+                        has_edges = any(st.get(k) for k in ("bt", "br", "bb", "bl"))
+                        bare = not ptexts and not has_edges   # a visible line alone makes an empty-text cell worth emitting even at row-end (the frame's closing edge lives there); font-only styling does NOT claim card width - LO's 16384-repeat tails inherit default fonts through their parent style chain, and counting those as painted stretched every row to MAXC the moment styles became font-aware
+                        while rep > 0 and col < MAXC:
+                            if (nrows, col) in covered:   # a previous row's rowspan owns this grid slot - consumes width but paints nothing of its own
+                                span_covered_row = True; rep -= 1; col += 1; continue
+                            if bare and col < leftcut:   # v2.7RC4j leading-gutter trim - same width-free advance as the trailing-tail skip below; uniform across every row by construction (leftcut is one sheet-global grid column), so no border rail can drift and xlsx parity holds for sheets whose !ref starts right of column A
+                                rep -= 1; col += 1; continue
+                            if bare and not tail[ci]:   # trailing filler beyond the last painted cell stays width-free (the LO 16384-repeat tails must never stretch rows to MAXC)
+                                rep -= 1; col += 1; continue
+                            attrs = ""
+                            if csp > 1 or rsp > 1:
+                                for rr2 in range(rsp):
+                                    for cc2 in range(csp):
+                                        if rr2 or cc2: covered.add((nrows + rr2, col + cc2))
+                                if csp > 1: attrs += ' colspan="%d"' % min(csp, MAXC - col)
+                                if rsp > 1 and (full or nrows + rsp <= 200): attrs += ' rowspan="%d"' % rsp
+                            out.append("<td%s%s>%s</td>" % (attrs, ' style="%s"' % stl if stl else "", txt or ("&nbsp;" if has_edges else "")))   # v2.7RC4i: bare filler still EMITS its slot in order (the document-order guard - skipping one mid-row would drag every following border rail left) but stays EMPTY so auto layout collapses it to minimum width exactly like the xlsx preview's empty cells do; bordered empties keep the &nbsp; box or their frame edge would have nothing to draw around
+                            rep -= 1; col += 1
+                    if len(out) == rowmark and not span_covered_row:   # a genuinely blank source row still earns one &nbsp; slot so the empty line keeps its height like in Excel/LibreOffice instead of collapsing to zero and fusing the neighbours together - but a row fully owned by rowspans stays an empty <tr>, or that pad td would mint a phantom column right of every frame
+                        out.append("<td>&nbsp;</td>")
+                    out.append("</tr>")
+                out.append("</table>")
+                return "".join(out), capped   # the joined frag keeps finish()'s row budget honest - element soup would count every tag as a separate "row" and sever the table mid-stream with an alien tail; capped rides back so the caller decides which offmore line (if any) is owed
+            built = []   # (name, html, capped) per sheet in workbook order - names straight from LO's own table:name attribute, numbered fallback for unnamed tables
+            for si, tbl in enumerate(sheets):
+                nm = esc(tbl.get("{%s}name" % TABLENS) or ("Sheet %d" % (si + 1)))
+                html_i, capped_i = build_sheet(tbl)
+                built.append((nm, html_i, capped_i))
+            if full and len(built) > 1:   # v2.7RC7 big card gets the xlsx-style picker: one select on top plus every sheet as a div it toggles - inline positional handler only (nothing calls into private renderer functions, so no IIFE boundary to cross), and hidden sheets stay display:none which is zero-height, so the zoom narrow/wide geometry check never measures invisible content
+                out = ['<div class="odsworkbook">', '<select class="xlsheetpick" onchange="var ds=this.parentNode.querySelectorAll(\'.odssheet\');for(var k=0;k<ds.length;k++)ds[k].style.display=(k===+this.value)?\'\':\'none\'">']
+                for i, (nm2, _, _) in enumerate(built): out.append('<option value="%d">%s</option>' % (i, nm2))
+                out.append("</select>")
+                for i, (_, html_i2, _) in enumerate(built): out.append('<div class="odssheet"%s>%s</div>' % (' style="display:none"' if i else "", html_i2))   # first sheet visible by default exactly like the picker's own first option is selected
+                out.append("</div>")
+                blocks.append("".join(out))
+            else:   # small card, or a single-sheet workbook anywhere: plain odsgrid table with no picker machinery - drag-safe under mouse-down reorder exactly like the xlsx contract keeps its small cards inert; the honest tails say what is missing instead of silently dropping it
+                html0 = built[0][1]
+                if built[0][2]: html0 += '<div class="offmore">… sheet continues - double-click for the full table</div>'   # a genuine ROW-budget cut on the first sheet only - capped can never be true where this branch runs in full mode
+                if not full and len(built) > 1: html0 += '<div class="offmore">… %d more sheets - double-click for the whole workbook</div>' % (len(built) - 1)   # sibling sheets ship nowhere on small cards; the big-card re-fetch is where they get their picker
+                blocks.append(html0)
     elif ext == ".odp":  # slide-scoped walk: each presentation:slide subtree gets its own separator, same look as the pptx one
         body = content.find("{%s}body" % OFFICENS)
         pres = None
@@ -3270,6 +3299,8 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   }
   var CODE_EXT = { c:"c", cc:"cpp", cpp:"cpp", cxx:"cpp", h:"cpp", cs:"cs", vb:"vb", vbs:"vb", bas:"vb",
                    java:"java", js:"javascript", json:"json", ps:"powershell", ps1:"powershell", py:"python", sql:"sql",
+                   xslt:"markup", xsl:"markup", xsd:"markup", rss:"markup", atom:"markup",
+                   config:"markup", b2mml:"markup", wsdl:"markup", resx:"markup",   // v2.7RC9: XML dialects ride markup, same as .xml
                    xml:"markup", yaml:"yaml", yml:"yaml", bat:"batch", cmd:"batch", sh:"bash", bash:"bash",
                    toml:"toml", properties:"properties", http:"http" };                          // v2.7RC6: extension -> Prism grammar id, mirrors the server's "code" map (sources in libs/prism-src/)
   function codeLang(url) {                                // same pure ext sniff on both cards - no shared state needed across script scopes
@@ -3932,6 +3963,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
    348 px cap shows ~23 uncapped lines while the server-side capped 20-line previews stay fully visible */
 .preview-slot pre { font-size: 10px; line-height: 1.5;
   white-space: pre; overflow: hidden; max-height: 348px; }   /* v2.6rc2: a bit smaller, still trim-only (no scrollbars anywhere on small cards) */
+.preview-slot[data-type="archive"] pre { line-height: 1.2; }   /* v2.7RC8b: zero leading (1) made box-drawing glyphs draw slightly into their neighbours' rows - this font paints them ~taller than the em-box, so a touch of clearance is mandatory; +20% is exactly +2px/line at the 10px card mono and lands between the old broken-gutter 1.5 and the overlapping 1 (unitless keeps big cards proportionally identical); text/code previews still ride their own reading rhythm untouched */
 /* markdown / docx previews share one slightly smaller font and a bottom cap - right side is
    clipped by the slot's own overflow rule above */
 .preview-slot[data-type="markdown"], .preview-slot[data-type="office"],
@@ -3964,7 +3996,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
   text-underline-offset: 2px; }
 /* xlsx preview: SheetJS renders a real <table> - compact grid, clipped on both sides like text */
 .preview-slot[data-type="excel"] { max-height: 420px; overflow: hidden; }
-.preview-slot[data-type="excel"] select.xlsheetpick { font-size: 11px; padding: 2px 4px; width: 100%; box-sizing: border-box; margin-bottom: 6px; }   /* v2.7RC4e sheet picker - BIG CARD ONLY (fillFullContent builds it there); theme ink inherited (no hardcoded colour) so both polarities stay clean */
+.preview-slot select.xlsheetpick { font-size: 11px; padding: 2px 4px; width: 100%; box-sizing: border-box; margin-bottom: 6px; }   /* v2.7RC7 unscoped on purpose - both the xlsx picker fillFullContent builds in-browser and the ODS workbook select the server splices into office_text fragments live under .preview-slot, so one rule styles both pickers identically; theme ink inherited (no hardcoded colour) so both polarities stay clean */
 .preview-slot table { border-collapse: collapse; width: 100%; font-size: 10px; }
 .preview-slot th, .preview-slot td { border: 1px solid rgba(128,128,128,.35); padding: 2px 6px;
   text-align: left; }

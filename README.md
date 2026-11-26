@@ -55,7 +55,7 @@ Posts can carry **several files**: click the 📎 icon next to the emoji button 
 
 Tilts can be removed again: hovering any card reveals a small **✕** in its upper-right corner. Clicking it opens a confirm dialog (Delete / Cancel) warning that an existing source file is deleted from disk as well — confirming removes the tilt's line from `chat.txt`, physically deletes the attachment if still present, and reloads the page without that tilt.
 
-On posting, images render as an inline preview inside the tilt (a download icon appears at its bottom-right corner on hover). Other files are rendered directly in the card whenever their content is recognised: PDFs show their first page drawn onto a canvas; DOCX/ODT convert to HTML, Markdown renders natively and RTF documents are drawn onto a canvas (first page only); plain text, log, csv, json, ini, conf, xml and yaml files display their opening lines as monospace preformatted text; HTML files open in a fully sandboxed frame with no capabilities at all (their scripts never run); video plays inline with native controls; .wmf metafiles, .ico icons and .exe programs rasterize on the server via Windows GDI+ so their picture or first icon appears centred in the card (download-only where that tooling is absent). Every preview is **capped** — long documents render only the beginning plus a hint that the full file is one click away — so cards stay light, and **every card keeps its download link**, whether it previews or not. .xlsx spreadsheets render their first sheet as a real table; only the legacy binary .xls keeps a bare download link. Files land in the data folder (`data_folder`), and `chat.txt` stores only the text plus an absolute link into that folder (a forward-slashed `file:///…` path, spaces %20-escaped) — so tilts keep working across restarts as long as the files stay where they were.
+On posting, images render as an inline preview inside the tilt (a download icon appears at its bottom-right corner on hover). Other files are rendered directly in the card whenever their content is recognised: PDFs show their first page drawn onto a canvas; PowerPoint .pptx decks render their slides as positioned miniature boxes with true font sizes via a lazy python-pptx import; ODT/ODS/ODP documents extract their formatted body (font size/bold/italic/colour survive) through stdlib zip+XML alone - zero wheels for that whole family; DOCX converts to HTML via mammoth, Markdown renders natively and RTF draws onto a canvas (first page only); source code (.c/.cpp/.cs/.java/.js/.json/.ps/.py/.sql/.xml/.yaml/.toml/.bat/.sh plus XML dialects like .xsd/.rss/.wsdl) gets Prism syntax highlighting from one vendored libs file; plain text, log, csv and ini files display their opening lines as monospace preformatted text; HTML files open in a fully sandboxed frame with no capabilities at all (their scripts never run); video plays inline with native controls; .wmf metafiles, .ico icons and .exe programs rasterize on the server via Windows GDI+ so their picture or first icon appears centred in the card (download-only where that tooling is absent). Every preview is **capped** — long documents render only the beginning plus a hint that the full file is one click away — so cards stay light, and **every card keeps its download link**, whether it previews or not. .xlsx spreadsheets render their first sheet as a real table; only the legacy binary .xls keeps a bare download link. Files land in the data folder (`data_folder`), and `chat.txt` stores only the text plus an absolute link into that folder (a forward-slashed `file:///…` path, spaces %20-escaped) — so tilts keep working across restarts as long as the files stay where they were.
 
 Uploads are routed by how they arrive: files **dragged onto the box or pasted** go out as one multipart request (that method proved reliable even for multi-GB drops — 4 GB verified), while anything attached through the 📎 paperclip always uses a chunked protocol — name reservation, ~8 MB slices streamed one after another, then commit, each step retried automatically. A drop larger than **256 MB** gets a hint to attach it via the paperclip instead of being sent directly.
 
@@ -70,9 +70,12 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 | Image (png/jpg/…) | full picture, scaled to fit the card                              |
 | PDF               | page 1 rendered by pdf.js                                         |
 | Word `.docx`      | document body via mammoth                                         |
-| Excel `.xlsx`     | first sheet as a table (SheetJS)                                  |
-| Markdown `.md`    | rendered text (marked)                                            |
-| Plain text        | small-font snippet of the start, truncated at card edge           |
+| Excel `.xlsx`/`.xlsm` | sheets with the file's own borders/fonts/fills; sheet picker on the big card |
+| PowerPoint `.pptx`  | slides as positioned miniatures, true font sizes (python-pptx lazy import)    |
+| ODF `.odt/.ods/.odp`| formatted body text via stdlib zip+XML only - zero wheels                     |
+| Markdown `.md`      | rendered text (marked)                                             |
+| Source code         | Prism-highlighted snippet (.c/.py/.js/… + XML dialects), vendored libs/prism-tb.min.js |
+| Plain text          | small-font snippet of the start, truncated at card edge            |
 | HTML              | sandboxed inline preview of the document                          |
 | RTF               | canvas rendering via rtfjs                                        |
 | WMF               | server-side rasterized to PNG (PowerShell GDI+), then shown       |
@@ -82,7 +85,7 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 | `.cab` / `.iso`    | entry tree via pinned `_libs/` libarchive DLL (ctypes)           |
 | Installer `.msi`   | component/file rows from stdlib `_msi`, zero new wheels          |
 
-Preview parsers are tiny local libraries served from the `libs/` folder next to app.py — no external requests ever leave your network.
+Preview parsers are tiny local libraries served from the `libs/` folder next to app.py (pdf.js, mammoth, marked, rtfjs, SheetJS and prism-tb.min.js) — no external requests ever leave your network.
 
 ### Full content on double click (big card)
 Every in-card preview is capped by design, so cards stay light. Double-clicking a tilt opens a **big card** — a full-window, rotation-free copy of that same post showing the format's *complete* content instead of just its opening snippet: the whole archive tree rather than 20 rows, every page of a PDF (each stretched to fill the big card) rather than page 1 only, an RTF document genuinely widened to fit by pixels computed from its own rendering loop, and video tracks filling the zoomed card's full height. The big card sits in a deliberately narrow column **only** when every single line of its content is at most ~80 characters wide (plain text, code, logs, archive trees) — anything wider than that, plus all images/GIFs/BMPs and any HTML document with long lines or heavy layout, automatically switches to full width instead. Double-clicking the big card again — or clicking its new ✕ button in the top-right corner, whose hover hint says "close", not delete — zooms it back down and dismisses it; the rating row still works on the enlarged copy exactly like on the original small card. The wrapper carries its own shadow and border so an opened big card never visually merges with the cards still sitting beneath it.
@@ -134,7 +137,7 @@ There are two ways to run the server. Both read **host and port from config.json
 
 ### 1. Python script (development / any OS)
 
-Python 3.10+ is all you need - the app uses only the standard library, so nothing to `pip install`:
+Python 3.10+ is all you need - the core uses only the standard library (optional preview wheels such as python-pptx import lazily and degrade to one honest card line when absent):
 
 ```
 python app.py            # serves http://localhost:8000 per config.json
