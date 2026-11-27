@@ -203,6 +203,18 @@ PREVIEW_TYPES = {
     ".exe": "exe",
     ".psd": "psd", ".tif": "tiff", ".tiff": "tiff",   # v2.8rc1: Pillow-rasterised bitmaps - server PNG cache, same honest-fallback contract as wmf
     ".tga": "tga", ".pcx": "pcx",
+    # v2.8rc2: camera RAW family - lazy rawpy (LibRaw) inside _pil_rasterize; .dng is the universal TIFF-based container covering every body that ships no vendor format
+    ".dng": "raw", ".crw": "raw", ".cr2": "raw", ".cr3": "raw",
+    ".nef": "raw", ".nrw": "raw",   # Nikon RAW - .nrw is the classic one users still carry
+    ".arw": "raw", ".sr2": "raw", ".srf": "raw",   # Sony / Minolta
+    ".orf": "raw",          # Olympus / Panasonic
+    ".rw2": "raw", ".rwl": "raw",                 # Pentax
+    ".raf": "raw", ".rfw": "raw",                 # Fujifilm
+    ".pef": "raw",
+    ".x3f": "raw",          # Sigma Foveon / Phase One
+    ".iiq": "raw",          # Phase One IQ series
+    ".erf": "raw",          # Epson
+    ".fit": "fits", ".fits": "fits",   # v2.8rc2: uncompressed astronomical FITS through our own ~50-line stdlib reader - zero install (no astropy, no numpy); compressed HDUs degrade honestly like any unreadable file
     ".dxf": "dxf",   # v2.8rc1: vendored dxf-viewer ESM bundle in libs/ (three.js included) - zero network, zero pip; .ai/.eps are deliberately NOT here - they are sniffed per file at card bake
     ".txt": "text", ".log": "text", ".csv": "text", ".ini": "text", ".conf": "text",   # plain-text family stays uncoloured by contract
     ".c": "code", ".cc": "code", ".cpp": "code", ".cxx": "code", ".h": "code",   # v2.7RC6: Prism-highlighted source (renderCode) - .h rides the cpp grammar as its superset
@@ -224,6 +236,113 @@ PREVIEW_TYPES = {
     ".zip": "archive", ".tar": "archive", ".tgz": "archive", ".gz": "archive",
     ".7z": "archive", ".rar": "archive", ".cab": "archive", ".iso": "archive", ".msi": "archive",
 }
+
+
+# v2.8rc2: the camera-RAW set _pil_rasterize routes to rawpy - derived from PREVIEW_TYPES so there is never a second hand-maintained list
+RAW_EXTS = frozenset(e.lstrip(".") for e, p in PREVIEW_TYPES.items() if p == "raw")
+
+
+def _fits_rasterize(src: str, dst: str) -> bool:
+    """v2.8rc2: uncompressed FITS (.fit/.fits) -> PNG through a pure-stdlib reader - no astropy, no numpy.
+
+    Walks 2880-byte blocks: parse the header cards we need (END sentinel + BITPIX/NAXIS*), skip
+    non-image / NAXIS!=2 HDUs, decode the first renderable 2D image block big-endian via struct at C
+    speed, min/max-normalise to 8-bit and hand PIL the raw buffer. Byte-range integer data skips every
+    per-pixel pass; float/wide-int data pays ONE pure-Python scale loop (cached PNG forever after).
+    Compressed HDUs (CCDSD/RICE) are deliberately out of scope - an unreadable file raises into the
+    caller's named-reason 404 line exactly like any other corrupt preview source."""
+    import struct
+    BLOCK = 2880                       # FITS is a sequence of fixed-size blocks, headers AND data alike
+    MAX_PIX = 25_000_000               # ~160 MB worst-case transient tuple - beyond that the one-time decode isn't worth tab RAM; larger frames stay download-only honestly
+    try:
+        size = os.path.getsize(src)
+    except OSError:
+        return False
+    if size < BLOCK:                   # not even a primary header block - never FITS in any conforming sense
+        return False
+    with open(src, "rb") as f:
+        for _hdu in range(64):         # bounded walk - a corrupted block chain can never spin the reader, and 64 HDUs is more than any real file carries
+            if f.tell() + BLOCK > size:
+                return False           # truncated stream before another header could even start
+            header_start = f.tell()
+            end_abs = None             # absolute offset of the byte just PAST the END card; a conforming primary array's pixel bytes begin EXACTLY there - mid-block, no padding (FITS 4.2.1), which is why we must seek to it explicitly instead of trusting the cursor after reading whole header blocks
+            bitpix, naxis, nax1, nax2, axis_prod, ext_like = 0, 0, 0, 0, 1, False   # axis_prod multiplies EVERY NAXISn (skip-seeks must jump whole arrays of any dimensionality); ext_like fires ONLY on card names that exist exclusively in extensions - binary tables and CCSDS compressed images both carry them, plain primary image headers never do
+            block_no = 0               # how many consecutive 2880-byte header blocks we've consumed for THIS HDU's header before finding END (a header can legally span several whole blocks - more than 36 keyword records)
+            while True:
+                if f.tell() + BLOCK > size:
+                    return False       # truncated mid-header, no END reached
+                blk_base = header_start + block_no * BLOCK
+                header = f.read(BLOCK)
+                found_end_in_this_block = False
+                for i in range(BLOCK // 80):
+                    card = header[i * 80:(i + 1) * 80].decode("ascii", "replace")   # decode the WHOLE record once, not just its key slice - everything downstream (.lstrip("="), int() on tokens, etc.) already assumes str, and bytes.lstrip passed a bare str literal raises TypeError before we ever reach END
+                    key = card[:8].strip()
+                    if key == "END":
+                        end_abs = blk_base + (i + 1) * 80   # byte right after the END keyword record itself, not a block boundary - primary arrays start pixel data there immediately with zero padding when nothing follows them in the file
+                        found_end_in_this_block = True
+                        break
+                    if key.startswith(("TTYPE", "TFORM", "TNAXIS", "TDIM")) or key in ("TTYPHDU", "TFIXED", "TFLOAT", "PCOUNT", "GCOUNT"):
+                        ext_like = True    # extension-only card names - deliberately NOT 'any T-word', because ordinary primary keywords like TELESCOP would false-flag every normal image
+                        continue
+                    if not (key == "BITPIX" or key.startswith("NAXIS")):
+                        continue           # history, comments, user keywords - irrelevant to the pixel walk
+                    rest = card[9:].lstrip().lstrip("=")          # spec value field starts at column 10; '=' or padding may lead
+                    token = rest.split("/")[0].split()           # strip the / comment, take the first numeric token
+                    if not token:
+                        continue                                   # a key card with no value is malformed - leave the zero default and let validation fail it honestly below
+                    try:
+                        v = int(token[0])
+                    except ValueError:
+                        return False                               # non-numeric where FITS demands an integer -> corrupt, stop the walk
+                    if key == "BITPIX": bitpix = v
+                    elif key == "NAXIS": naxis = v
+                    else:                                            # NAXISn with digits - EVERY one multiplies the pixel product; axes 1+2 additionally name themselves for the 2D render path (tuple CONSTRUCTION, never item-assignment into a literal tuple)
+                        axis_prod *= v                               # every axis contributes its length to the total regardless of order
+                        if len(key) == 6 and key[5] in ("1", "2"):
+                            nax1, nax2 = (v, nax2) if key[5] == "1" else (nax1, v)
+                block_no += 1
+                if found_end_in_this_block or f.tell() >= size:
+                    break       # END reached this header (stop consuming blocks for it), or EOF hit before any END card could appear at all
+            if end_abs is None:
+                return False       # walked every available block of this header without meeting a single END keyword - not a conforming FITS stream anywhere we looked
+            data_len = axis_prod * abs(bitpix) // 8 if (naxis > 0 and bitpix != 0) else 0   # element size from BITPIX; NAXIS=0 carries no data unit at all
+            padded = ((data_len + BLOCK - 1) // BLOCK) * BLOCK    # every data unit pads to whole blocks - a skip-seek that forgot this slack would land the next header mid-array
+            if end_abs + padded > size:
+                return False       # truncated stream before this HDU's own array ends, measured from the REAL pixel start (not a block boundary), which is exactly where FITS places an unextended primary array's first byte
+            f.seek(end_abs)        # land precisely on pixel byte zero - for extensions this same absolute position already IS a block boundary by construction of how earlier skip-seeks advanced; for a lone primary array it can be mid-block, and seeking here is what makes the read below decode true sensor values instead of header bytes
+            if naxis == 2 and bitpix in (-64, -32, -16, 8, 16, 32) and not ext_like:   # a CCSDS compressed 'image' also reads NAXIS=2 with BITPIX=-32 but always carries the extension cards above - ext_like keeps its garbage block away from struct.unpack
+                npix = axis_prod   # for NAXIS==2 that product IS nax1*nax2 exactly
+                if 4 <= npix <= MAX_PIX:    # degenerate strips (<4 px) and oversized frames both keep walking below (a later small HDU might still render); the console note fires at most once per process, never per render
+                    buf = f.read(data_len)
+                    if len(buf) != data_len:      # file claims more pixels than it holds - corrupt size fields fail honestly instead of decoding a partial frame
+                        return False
+                    vals = struct.unpack(">" + str(npix) + {-64: "d", -32: "f", -16: "h", 8: "B", 16: "H", 32: "i"}[bitpix], buf)   # big-endian is the FITS mandate; byte data ignores endianness anyway
+                    try:
+                        from PIL import Image    # lazy on purpose - same zero-dependency contract as every preview wheel here (file_preview=0 imports nothing at all)
+                    except ImportError:
+                        log.warning("FITS preview unavailable - Pillow not importable; pip install pillow")
+                        return False
+                    lo, hi = min(vals), max(vals)                      # C-speed scans over the unpacked tuple - no Python-level loop anywhere in this pair
+                    if bitpix == 8:
+                        buf8 = buf                                     # byte-range integer data needs zero per-pixel work
+                    elif hi > lo:
+                        k = 255.0 / (hi - lo)
+                        buf8 = bytes(int((v - lo) * k + 0.5) for v in vals)   # the ONE pure-Python pass float/wide-int data ever pays; the cached PNG makes it a one-time cost forever after
+                    else:
+                        buf8 = b"\x7f" * npix                           # a flat image (hi==lo) has no contrast anywhere - mid-gray IS its honest render
+                    im = Image.frombytes("L", (nax1, nax2), buf8)      # L mode accepts the byte buffer directly; convert + ceiling mirror every other bitmap route in this file
+                    rgb = im.convert("RGB")
+                    if nax1 > 1920:
+                        rgb = rgb.resize((1920, max(2, int(nax2 * 1920 / nax1))), Image.LANCZOS)   # same width cap the GDI+/Pillow routes apply - no multi-megapixel card images
+                    rgb.save(dst, "PNG")
+                    return True
+                elif not getattr(_fits_rasterize, "_big_warned", False):
+                    _fits_rasterize._big_warned = True
+                    log.warning("FITS preview of %s skipped - the first image HDU holds %d pixels outside the 4..%.0fM renderable window; frames that big stay download-only",
+                                os.path.basename(src), npix, MAX_PIX // 1_000_000)
+            if data_len:                       # exactly ONE advance per non-rendering iteration - every path above either RETURNed or falls through here once and only once
+                f.seek(end_abs + padded, 0)    # jump this unrenderable array (cube / table / compressed extension / NAXIS=0 header-only) whole; absolute seek from the true pixel start keeps the cursor on the next header's real offset even when that data unit began mid-block like a lone primary array does
+        return False   # walked every HDU and found nothing renderable (header-only files, all-extension cubes) -> honest download-only card
 
 
 def _fmt_size(n: int) -> str:
@@ -2982,14 +3101,15 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (/light/.test(scheme)) wrap.classList.add("tb-sel-light");   // the sheet's own declared polarity - normal/auto (no theme) stays on the dark default
     wrap.appendChild(selBtn);
     document.body.appendChild(wrap);   /* v2.6rc2: body-attach MUST precede the slot-width measurement below - a detached node reports clientWidth 0 */
-    /* text + archive in the narrow big card: font sized so one full 80-char monospace line spans the slot width exactly (no right-edge clipping).
+    /* mono previews in BOTH zoom variants get a proportional big-card bump: narrow spans its card width exactly (full 80-char line, no right-edge clipping),
+       wide runs at ~53% of that span size (two "still too big" feedback passes - /90 after /72 was cut) so it reads comfortably larger than the small card without shouting; long lines h-scroll inside the slot per the v2.6rc2 contract.
        The custom property rides on the SLOT, not the <pre>, so fillFullContent's innerHTML swap can't wipe it; the zoom CSS block consumes --tb-zs-fs. */
-    if (narrow && zslot) { const tt = zslot.dataset.type || "";
+    if (zslot) { const tt = zslot.dataset.type || "";
       const sps = getComputedStyle(zslot);
       const iw = Math.max(0, zslot.clientWidth - parseFloat(sps.paddingLeft || 0) - parseFloat(sps.paddingRight || 0));
-      if (tt === "text" || tt === "archive" || tt === "code") {   // v2.7RC6: source is monospace like the other pre-based previews - one full line spans the narrow card width exactly
-        zslot.style.setProperty("--tb-zs-fs", Math.max(10, Math.floor(iw / 48)) + "px");   // mono advance 0.6em -> 80ch == 48em of width; floor() = never overflow
-      } else if (tt === "office" || tt === "markdown" || tt === "office_text") {
+      if (tt === "text" || tt === "archive" || tt === "code") {   // mono family: /48 spans exactly on narrow; /90 = the same formula at ~53% on wide (floor() keeps every line from overflowing)
+        zslot.style.setProperty("--tb-zs-fs", Math.max(10, Math.floor(iw / (narrow ? 48 : 90))) + "px");   // mono advance 0.6em -> 80ch == 48em of width on narrow; wide keeps the ratio, just smaller
+      } else if (narrow && (tt === "office" || tt === "markdown" || tt === "office_text")) {   // reflow types never zoom wide by rule - the v2.6rc2 narrow-only reading-size bump is unchanged
         zslot.style.setProperty("--tb-zs-fs", Math.max(13, Math.floor(iw / 40)) + "px");   /* v2.6rc2: proportional body text ~0.5em advance -> /40; docx/odt reflow to the slot width (no bitmap to stretch), so a bigger reading size is the right fix - floor() keeps embedded <pre>/tables from overflowing */
       }
     }
@@ -3086,7 +3206,10 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
             if (r2.status === 206 && m && Number(m[1]) > TEXT_CAP)
               note = `\u2026 truncated at ${(TEXT_CAP >> 20)} MiB - full file via download below`;
             const zw = clone.closest(".tb-zoom-wrap");   // v2.6rc2: the WHOLE document decides the width variant - one late line >80 chars (or an unscannable truncated tail) means wide; everything else flips back to narrow now that the real text is in hand
-            if (zw) { let tooWide = false; for (const l of text.split(/\r?\n/)) if (l.length > 80) { tooWide = true; break; } zw.classList.toggle("tb-zoom-narrow", !(tooWide || note)); }
+            if (zw) { let tooWide = false; for (const l of text.split(/\r?\n/)) if (l.length > 80) { tooWide = true; break; } zw.classList.toggle("tb-zoom-narrow", !(tooWide || note));
+              // v2.8rc2: a narrow->wide flip invalidates open()'s narrow-computed --tb-zs-fs - re-measure against the slot's NEW width with that variant's own ratio (narrow /48, wide /90 = ~53%) so the mono font keeps its proportional rule (markdown can't flip wide by rule, archive never flips here)
+              if (t === "text" || t === "code") { const sps = getComputedStyle(slot); const iw2 = Math.max(0, slot.clientWidth - parseFloat(sps.paddingLeft || 0) - parseFloat(sps.paddingRight || 0)); if (iw2 > 0) slot.style.setProperty("--tb-zs-fs", Math.max(10, Math.floor(iw2 / (zw.classList.contains("tb-zoom-narrow") ? 48 : 90))) + "px"); }
+            }
           } else {   // archive: server tree walker with the card's line budget lifted (its own safety cap stays inside)
             const r2 = await fetch(url + "?list=1&full=1");
             if (!r2.ok) throw new Error("listing HTTP " + r2.status);
@@ -3725,7 +3848,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "excel") await renderExcel(slot);
       else if (t === "rtf") await renderRtf(slot);
       else if (t === "wmf" || t === "ico" || t === "exe") renderGdiPreview(slot, t);
-      else if (t === "psd" || t === "tiff" || t === "tga" || t === "pcx") renderRastPreview(slot);   // v2.8rc1: Pillow-rasterised bitmaps - server PNG cache, identical contract to wmf
+      else if (t === "psd" || t === "tiff" || t === "tga" || t === "pcx" || t === "raw" || t === "fits") renderRastPreview(slot);   // v2.8rc1+rc2: Pillow-rasterised bitmaps, camera RAW via lazy rawpy, and uncompressed FITS through the stdlib reader - one shared cached-PNG contract for all of them
       else if (t === "office_text") await renderOfficeText(slot);   // v2.7RC1: pptx + ODF text extract
       else if (t === "text") await renderText(slot);
       else if (t === "code") await renderCode(slot);   // v2.7RC6: Prism-highlighted source family
@@ -4111,9 +4234,9 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .tb-zoom-wrap .preview-slot video { max-height: none; height: calc(100vh - 160px); }   /* v2.6rc2: player fills the big card's content height instead of floating at its 320px small-card cap - letterboxing absorbs any aspect mismatch; audio stays a bar */
 .tb-zoom-wrap .preview-slot[data-type="rtf"] canvas { display: block; margin: 0 auto; width: 100%; height: auto; }   /* v2.6rc2 fix: definite width, not just a max - rtfjs canvases narrower than the card stretched to fill it (slight upscale, aspect preserved) instead of floating centred in gaps */
 .tb-zoom-wrap .preview-slot pre { max-height: none; overflow: visible; }
-.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="text"] pre,
-.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="archive"] pre,
-.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="code"] pre { font-size: var(--tb-zs-fs, 12px); }   /* v2.6rc2/v2.7RC6: text+archive+source are all mono - measured in open() so a full 80-char line spans the narrow card width exactly */
+.tb-zoom-wrap .preview-slot[data-type="text"] pre,
+.tb-zoom-wrap .preview-slot[data-type="archive"] pre,
+.tb-zoom-wrap .preview-slot[data-type="code"] pre { font-size: var(--tb-zs-fs, 12px); }   /* v2.8rc2: mono family in BOTH variants - open() sizes the font per variant (narrow = exact span of card width, wide = ~53% of that) so a full line never clips; long lines h-scroll inside the slot */
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="office"],
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="markdown"] { font-size: var(--tb-zs-fs, 14px); line-height: 1.5; }   /* docx/markdown keep the v2.6rc2 reading-size rule - office_text left this on purpose below */
 /* v2.7RC1 full-width contract for ODF (replaces the earlier proportional-transform rule): the big narrow card reflows the fragment at the slot's own width - runs keep their true pt sizes from the document, headings/margins stay data-driven inline, and text word-wraps at the right edge of the card. No font-size or line-height override here: it would diverge from what reads 100% correct on the small card */
@@ -4637,7 +4760,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "Cache-Control": "public, max-age=31536000"})
         elif path.startswith(("/wmf/", "/ico/", "/exe/")):  # v2.4.x: GDI+ raster previews (.wmf/.ico/.exe)
             self._gdi_preview(path)
-        elif path.startswith(("/psd/", "/tif/", "/tiff/", "/tga/", "/pcx/")):   # v2.8rc1: Pillow-rasterised bitmap previews
+        elif path.startswith(("/psd/", "/tif/", "/tiff/", "/tga/", "/pcx/", "/raw/", "/fits/")):   # v2.8rc1 + rc2: Pillow-rasterised bitmaps, camera RAW via lazy rawpy, and uncompressed FITS through the pure-stdlib reader
             self._pil_preview(path)
         elif path.startswith("/logo/"):  # v1.16.1: static assets for header.html from <app-folder>/logo/
             name = unquote(path[len("/logo/"):])
@@ -4929,7 +5052,9 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     _PIL_PREFIXES = {"psd": ("psd",), "tif": ("tif",), "tiff": ("tif", "tiff"),   # v2.8rc1: route prefix -> accepted real extensions (.tif/.tiff share one viewer type)
-                    "tga": ("tga",), "pcx": ("pcx",)}
+                    "tga": ("tga",), "pcx": ("pcx",),
+                    "raw": tuple(RAW_EXTS),    # v2.8rc2: one /raw/ route serves the whole camera-RAW family - derived set above, never a hand list
+                    "fits": ("fit", "fits")}   # v2.8rc2: stdlib FITS reader, same lazy-import + honest-fallback contract as every other preview wheel here
 
     def _pil_preview(self, path: str) -> None:
         """v2.8rc1: serve /psd/, /tif(f)/, /tga/ and /pcx/ as cached PNG previews.
@@ -4974,18 +5099,44 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _pil_rasterize(src: str, dst: str) -> bool:
-        """v2.8rc1: .psd/.tif/.tiff/.tga/.pcx -> flattened PNG through Pillow (in-process).
+        """v2.8rc1: .psd/.tif/.tiff/.tga/.pcx -> flattened PNG through Pillow (in-process); v2.8rc2 adds camera RAW via rawpy.
 
         Unlike the GDI+ path there is no subprocess - Pillow's own readers composite PSD layer stacks,
-        de-palette TGA and decode classic PCX natively. The wheel is imported lazily inside this function:
-        with "file_preview": 0 nothing preview-related may import at all, and a missing wheel degrades
-        to one honest card line + this single warning instead of a startup crash."""
+        de-palette TGA and decode classic PCX natively, and rawpy (LibRaw) demosaics the sensor data of every
+        body in RAW_EXTS - preferring the embedded JPEG thumb when one exists because it skips all demosaic math.
+        Both wheels import lazily inside this function: with "file_preview": 0 nothing preview-related may import at
+        all, and a missing wheel degrades to one honest card line + its single warning instead of a startup crash."""
         try:
             from PIL import Image   # lazy on purpose - see the contract note above
         except ImportError:
             log.warning("bitmap preview unavailable - Pillow not importable; pip install pillow")
             return False
-        im = Image.open(src)
+        ext_low = os.path.splitext(src)[1].lower().lstrip(".")
+        if ext_low in ("fit", "fits"):   # v2.8rc2: uncompressed FITS through the stdlib reader above - zero install cost, no numpy, no astropy; compressed HDUs degrade to the same honest line as any unreadable file
+            return _fits_rasterize(src, dst)
+        im = None
+        if ext_low in RAW_EXTS:   # v2.8rc2: camera RAW needs libraw's demosaic math - rawpy wraps it, imported lazily under the SAME zero-dependency contract as Pillow (file_preview=0 imports nothing at all)
+            try:
+                import rawpy
+            except ImportError:
+                if not getattr(_pil_rasterize, "_rawpy_warned", False):   # one console note per process, never per render
+                    _pil_rasterize._rawpy_warned = True
+                    log.warning("RAW preview unavailable - rawpy missing from interpreter; pip install rawpy (libraw wrapper)")
+            else:
+                import io
+                with rawpy.imread(src) as rp:   # a corrupt/foreign container raises here -> the caller's except gives the named-reason 404 line, same contract as Image.open below
+                    try:                        # the camera's own JPEG preview rides inside every RAW file - near-zero decode cost, skips all demosaic math
+                        th = rp.extract_thumb()
+                        if th.format == rawpy.ThumbFormat.JPEG and len(th.data) > 512:
+                            im = Image.open(io.BytesIO(th.data))
+                        elif th.format == rawpy.ThumbFormat.BITMAP and th.data is not None:   # bitmap thumbs ship as plain RGB numpy arrays per the libraw contract
+                            im = Image.fromarray(th.data, "RGB")
+                    except Exception:
+                        pass                     # some bodies embed nothing usable -> the full decode below decides the card line
+                    if im is None:
+                        im = Image.fromarray(rp.postprocess(), "RGB")   # full pipeline - demosaic + white balance; slow on a big sensor but complete, cached forever after this one pass
+        if im is None:                           # non-RAW formats (and RAW when the wheel is absent) ride the plain Pillow path unchanged - UnidentifiedImageError raises into _pil_preview's named-reason log exactly as before
+            im = Image.open(src)
         im.load()                                # force the full decode now (a PSD composite flattens here)
         rgb = im.convert("RGB")                  # palettes / alpha / CMYK all normalise to one storable format
         w, h = rgb.size
