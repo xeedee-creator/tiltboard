@@ -84,6 +84,9 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 | `.7z` / `.rar`     | entry listing via lazy py7zr/rarfile import, DLL fallback        |
 | `.cab` / `.iso`    | entry tree via pinned `_libs/` libarchive DLL (ctypes)           |
 | Installer `.msi`   | component/file rows from stdlib `_msi`, zero new wheels          |
+| FITS `.fit/.fits`  | Bayer-demosaiced astro render (stdlib + numpy), tuned via `fits_config.json` — see [FITS_CONFIG.md](FITS_CONFIG.md) |
+| Camera RAW         | `.nef` / `.cr2` / `.nrw` / … via lazy rawpy import, same hidden-import contract |
+| PSD/TIF/TGA/PCX    | Pillow-routed into the PNG cache; `.ai`/`.eps` with a `%PDF-` head go to pdf.js; `.dxf` via vendored dxf-viewer |
 
 Preview parsers are tiny local libraries served from the `libs/` folder next to app.py (pdf.js, mammoth, marked, rtfjs, SheetJS and prism-tb.min.js) — no external requests ever leave your network.
 
@@ -197,6 +200,8 @@ Out-of-range or non-numeric grid values fall back to the defaults (a warning is 
 **Supervisor tier (`pass_supervisor`).** When this key holds its own non-empty password value, its holder is the only one who can delete any tilt or remove a post carrying an "fa:" prefix; `pass_full_access` holders keep posting and mouse-drag reordering but lose every delete right of their own while supervisor exists, and read-only visitors still browse card content and rate. Leaving it empty (or absent) leaves today's two-tier rules untouched, and if any two keys happen to share one password value the higher tier wins: supervisor beats full_access, which beats read_only.
 
 **Per-user override.** The gear icon's settings box offers *Rows* and *Columns* next to *Name* and *Style*. Saved values go into the visitor's browser cookie (`tiltboard`) and beat the config file; new visitors start from the config defaults. Changing the grid reloads the page, re-paginates at that user's own page size (rows × columns), and lays cards out row-major — newest top-left, filling right along each row, oldest of the page bottom-right — with the arrow pair kept for stepping through older pages client-side (no full reload).
+
+**Astronomy FITS tuning (`fits_config.json`).** The `.fit` / `.fits` preview pipeline (Bayer demosaic, black point, asinh stretch, green balance, grain smoothing, …) has 14 tuning knobs that live in their own `fits_config.json` next to `config.json` instead of the main config — a missing file is auto-written with the working baseline, and a stray `fits_*` key left in `config.json` is superseded per key. Every parameter, the baseline table and the edit workflow (restart + clear `_cache/fits/`) are documented in **[FITS_CONFIG.md](FITS_CONFIG.md)**.
 
 ## Optional header (header.html)
 

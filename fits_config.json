@@ -1,0 +1,16 @@
+{
+  "fits_stretch": "asinh",
+  "fits_asinh_alpha": 50,
+  "fits_contrast": 0,
+  "fits_color_boost": 1,
+  "fits_green_boost": 0.95,
+  "fits_green_cap": 0,
+  "fits_denoise": 0,
+  "fits_float_median": 0,
+  "fits_median": 0,
+  "fits_med_subtract": 1,
+  "fits_smooth": 0.55,
+  "fits_grain_smooth": 64,
+  "fits_wide5": 0,
+  "fits_black_point": 0.55
+}

@@ -37,6 +37,10 @@ from xml.etree import ElementTree as ET   # v2.7RC1: ODF content.xml text extrac
 from xml.sax.saxutils import escape        # v2.7RC1 tier A: escapes office span text so <>&" stay inert in the html fragment
 import tarfile  # v2.5.0: in-card archive listings (tar/tgz/gz-tarball)
 import gzip     # v2.5.0: single-file gzip archives
+try:    # v2.8rc5: OPTIONAL accelerator for the FITS Bayer pipeline only - the pure-python loops stay the contract, numpy just makes a full-res render take seconds instead of minutes; absent numpy (or any failure inside the fast path) falls through to the untouched slow path, so zero-dependency holds either way
+    import numpy as _np
+except ImportError:
+    _np = None
 
 # Frozen (PyInstaller/Nuitka .exe): __file__ points into a temp unpack dir,
 # so anchor on the executable itself; plain `python app.py` keeps old behavior.
@@ -45,6 +49,7 @@ if getattr(sys, "frozen", False):
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+FITS_CONFIG_PATH = os.path.join(BASE_DIR, "fits_config.json")   # v2.8rc6: every fits_* knob moved out of config.json into this side file - absent = built-in defaults, main-config keys still work but this file wins per key
 CHAT_PATH = os.path.join(BASE_DIR, "chat.txt")
 LOG_PATH = os.path.join(BASE_DIR, "tiltboard.log")
 # Styles ship inside the .exe (built with --add-data) so a standalone
@@ -168,7 +173,7 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "2.4.0"  # v2.1.6: no pass_read_only + full password set -> visitors without a cookie
+VERSION = "2.9.0"  # v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login
 #                  button upgrades them to a full session with pass_full_access;
 # v2.1.5: tabs with an invalidated cookie stop polling after the first 401, and their /posts poll's
@@ -240,6 +245,217 @@ PREVIEW_TYPES = {
 
 # v2.8rc2: the camera-RAW set _pil_rasterize routes to rawpy - derived from PREVIEW_TYPES so there is never a second hand-maintained list
 RAW_EXTS = frozenset(e.lstrip(".") for e, p in PREVIEW_TYPES.items() if p == "raw")
+
+
+def _fits_bayer_np(np, vals, nax1, nax2, w2, h2, xoff, yoff, map_a, map_b, seam_blk, lo0, med0, hi0, stretch_curve, asinh_alpha, fmed_gate, dst):
+    """v2.8rc5: numpy-accelerated twin of the Bayer branch inside _fits_rasterize - SAME math, SAME pass order, SAME endpoints, only the 8M-pixel python loops become array ops (the whole render drops from ~5min to seconds).
+
+    Fidelity contract with the slow path: upper-middle-of-sorted medians (len//2) everywhere instead of np.median, the same stride max(1, npix//4096) sampling, the same clamped-edge 3x3 windows, the same byte_of curve formulas - so a given frame renders byte-identical (modulo float reassociation) whichever path ran. The call site wraps this in try/except and falls through on ANY exception, so a numpy quirk can never break a render that the slow path already proved works."""
+    from PIL import Image    # lazy on purpose - same zero-dependency contract as the slow path's own import (file_preview=0 imports nothing)
+    cfg = CONFIG
+    V = np.asarray(vals, dtype=np.float64).reshape(nax2, nax1)    # vals arrives as one flat decoded list - plane() indexes it as the full sensor grid
+    npix = w2 * h2
+
+    def plane(off):
+        r0 = yoff + off // nax1
+        c0 = xoff + off % nax1
+        return V[r0:r0 + 2 * h2:2, c0:c0 + 2 * w2:2]
+
+    # ---- demosaic (seam split identical: columns >= seam_blk take the row-flipped map_b) ----
+    R = plane(map_a[0]); G = (plane(map_a[1]) + plane(map_a[3])) * 0.5; B = plane(map_a[2])
+    if map_b is not None:
+        cols = np.arange(w2)[None, :]
+        R = np.where(cols < seam_blk, R, plane(map_b[0]))
+        G = np.where(cols < seam_blk, G, (plane(map_b[1]) + plane(map_b[3])) * 0.5)
+        B = np.where(cols < seam_blk, B, plane(map_b[2]))
+    rgb = np.stack((R, G, B), axis=-1)
+
+    sst = max(1, npix // 4096)
+    idx_s = np.arange(0, npix, sst)
+    raw_samp = [rgb.reshape(npix, 3)[idx_s, ch] for ch in range(3)]   # pre-subtract sample per channel - the smooth's noise calibration must read this, not the floored planes
+
+    # ---- msub: per-channel sky median subtracted in linear space, floored at zero ----
+    msub_on = cfg.get("fits_med_subtract", 1) in (1, True)
+    if msub_on:
+        flat = rgb.reshape(npix, 3)
+        samp = flat[idx_s]
+        for ch in range(3):
+            med_c = np.sort(samp[:, ch])[len(samp) // 2]
+            flat[:, ch] = np.maximum(flat[:, ch] - med_c, 0.0)
+        # gtail/gboost: one top-100 median per channel of the post-subtract residuals, auto violet/green balance (re-sampled AFTER the floor - the slow path reads rgb_f here, not the pre-subtract draw)
+        psamp = flat[idx_s]
+        gtail = []
+        for ch in range(3):
+            t_all = np.sort(psamp[:, ch])
+            tail = t_all[-100:] if len(t_all) >= 3 else t_all
+            gtail.append(tail[len(tail) // 2])
+        rb_mid = (gtail[0] + gtail[2]) * 0.5
+        auto_g = (rb_mid / gtail[1]) if (gtail[1] > 1e-9 and rb_mid > 1e-9) else 1.0
+        gboost = cfg.get("fits_green_boost", 1.0)
+        try: gboost = float(gboost)
+        except (TypeError, ValueError): gboost = 1.0
+        gboost = min(8.0, max(0.0, auto_g * gboost))
+        if gboost != 1.0:
+            flat[:, 1] *= gboost
+        # pool refit: mapper endpoints follow the post-subtract data (median black point, R/B-only top-100 white point)
+        ps = np.sort(flat[idx_s].ravel())
+        med0 = ps[len(ps) // 2]
+        rb = np.sort(flat[idx_s][:, [0, 2]].ravel())
+        hi0 = rb[-100:][min(len(rb), 100) // 2]
+        if hi0 <= med0: hi0 = ps[-1]
+        lo0 = ps[0]
+        _bp = cfg.get("fits_black_point", 0.5)   # v2.8rc5: same 0..1 black-point quantile as the slow path, re-read here so the numpy twin stays byte-identical when msub re-fits the endpoints
+        try: _bp = min(1.0, max(0.0, float(_bp)))
+        except (TypeError, ValueError): _bp = 0.5
+        _bp2 = ps[min(len(ps) - 1, max(0, int(_bp * (len(ps) - 1))))]
+        med0 = _bp2   # v2.8rc5: the dial value IS the black point at every position (0=max-pool -> sky reads pure 0, per his "1=top 4096 of black" spec)
+        if hi0 <= med0: hi0 = med0 + 1.0   # ...and when the dial lands at/above the white point, raise the effective ceiling one ADU over it (this block owns med0/hi0 from here on, the caller's values never reach to8)
+
+    # ---- fmed: per-channel 3x3 same-channel median on demosaiced floats, MAD-capped gate ----
+    _fmed_raw = cfg.get("fits_float_median", 0)
+    try: _fmed_raw = int(_fmed_raw)
+    except (TypeError, ValueError): _fmed_raw = 0
+    if _fmed_raw > 0 and fmed_gate:
+        for ch in range(3):
+            C = rgb[:, :, ch]
+            P = np.pad(C, 1, mode="edge")
+            nbrs = []
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy or dx:
+                        nbrs.append(P[1 + dy:1 + dy + h2, 1 + dx:1 + dx + w2])
+            stack8 = np.stack(nbrs, axis=0)
+            m8 = stack8.sum(axis=0) * 0.125
+            sig = np.sqrt(((stack8 - m8) ** 2).sum(axis=0) * 0.125)
+            mad_sigma = 0.0
+            if msub_on:
+                nz = C.ravel()[idx_s]    # flat-index the plane - C is 2D (h2,w2) here, C[idx_s] would IndexError and silently drop the whole render to the slow path
+                nz = nz[nz > 0.0]
+                if len(nz) >= 64:
+                    nz_s = np.sort(nz)
+                    m0 = nz_s[len(nz_s) // 2]
+                    dev = np.sort(np.abs(nz - m0))
+                    mad_sigma = dev[len(dev) // 2] * 1.4826
+            thr = np.minimum(sig, mad_sigma) if mad_sigma > 1e-9 else sig
+            gate = np.abs(C - m8) <= np.maximum(4.0, 1.5 * thr)
+            rgb[:, :, ch] = np.where(gate, C, np.sort(stack8, axis=0)[3])
+
+    # ---- smooth: linear-space edge-preserving (hat-kernel) blend before stretch ----
+    _sm_raw = cfg.get("fits_smooth", 0)
+    if isinstance(_sm_raw, bool): _sm_v = 1.0 if _sm_raw else 0.0
+    elif isinstance(_sm_raw, (int, float)): _sm_v = float(_sm_raw)
+    else: _sm_v = 0.0
+    if _sm_v != _sm_v or not (0.0 <= _sm_v <= 16.0): _sm_v = 0.0
+    try: wide_on = int(cfg.get("fits_wide5", 0)) > 0
+    except (TypeError, ValueError): wide_on = False
+    if _sm_v > 0:
+        sig_max = 0.0
+        for rs in raw_samp:
+            if not len(rs): continue
+            rs_s = np.sort(rs)
+            m0 = rs_s[len(rs_s) // 2]
+            dev = np.sort(np.abs(rs - m0))
+            sig_max = max(sig_max, dev[len(dev) // 2] * 1.4826)
+        s_eff = (sig_max if sig_max > 1e-9 else 1.0) * _sm_v
+        if npix > 8_000_000 and w2 >= 8 and h2 >= 8:
+            wq = (w2 - 4) // 4 + 1
+            hq = (h2 - 4) // 4 + 1
+            C = rgb[:4 * hq, :4 * wq].reshape(hq, 4, wq, 4, 3).sum(axis=(1, 3)) * 0.0625
+        else:
+            wq, hq = w2, h2
+            C = rgb
+        inv_s2 = 1.0 / (s_eff * s_eff)
+        wr = 2 if wide_on else 1
+        P = np.pad(C, ((wr, wr), (wr, wr), (0, 0)), mode="edge")
+        acc = np.zeros_like(C); wsum = np.zeros_like(C)
+        for dy in range(-wr, wr + 1):
+            for dx in range(-wr, wr + 1):
+                if not (dy or dx): continue
+                u = P[wr + dy:wr + dy + hq, wr + dx:wr + dx + wq]
+                d = np.abs(C - u)
+                wgt = np.where(d < s_eff, 1.0 - d * d * inv_s2, 0.0)
+                acc += wgt * u; wsum += wgt
+        C = (C + acc) / (1.0 + wsum)
+    else:
+        wq, hq = w2, h2
+
+    # ---- to8: the shared byte_of mapper, vectorized (flat->127, linear, log, asinh) ----
+    arr = C if _sm_v > 0 else rgb
+    if hi0 == lo0:
+        out8 = np.full((hq, wq), 127, dtype=np.uint8)
+        out = np.repeat(out8[:, :, None], 3, axis=-1)
+    elif stretch_curve == 0:
+        u = (arr - lo0) / (hi0 - lo0)
+        out = np.floor(u * 255.0 + 0.5)
+        out = np.where(arr < lo0, 0.0, out)
+        out = np.clip(out, 0, 255).astype(np.uint8)
+    else:
+        u = (arr - med0) / (hi0 - med0)
+        if stretch_curve == 1:
+            t = np.log1p(np.maximum(u, 0.0) / 0.08) / _np.log1p(1.0 / 0.08)
+        else:
+            t = np.arcsinh(np.maximum(u, 0.0) * asinh_alpha) / _np.arcsinh(asinh_alpha)
+        out = np.floor(t * 255.0 + 0.5)
+        out = np.where(u <= 0.0, 0.0, out)
+        out = np.clip(out, 0, 255).astype(np.uint8)
+
+    buf8 = bytearray(np.ascontiguousarray(out).tobytes())
+    _fits_poststretch(buf8, wq, hq, 3)
+    _fits_postmedian(buf8, wq, hq)   # v2.8rc6: fits_median (3x3 byte median) + fits_grain_smooth (gated 3x3 box mean) in one shared tail - both off by default so every existing render stays byte-for-byte untouched
+    im = Image.frombytes("RGB", (wq, hq), bytes(buf8))
+    if wq > 1920 and _sm_v <= 0:    # width-cap only on the unsmoothed branch - the slow path's smooth branch never resizes (its own comment: downscaling already lands below the cap), so the twin must not either or the two paths disagree by a few pixels
+        im = im.resize((1920, max(2, int(hq * 1920 / wq))), Image.LANCZOS)
+    im.save(dst, "PNG")
+    return True
+
+
+def _fits_median3(buf8: bytearray, wpx: int, hpx: int) -> None:
+    """v2.8rc3 knob fits_median: in-place 3x3 median over the stretched bytes, all three channels filtered together.
+
+    A median is an order statistic, not arithmetic: it commutes with the monotonic stretch curve (median(f(x)) = f(median(x))),
+    so filtering here is equivalent to a linear-space median before byte_of - yet it needs only this one insertion point,
+    shared by the numpy fast path and both slow-path exits, keeping the twins byte-identical. It removes isolated single-pixel
+    grain and leftover hot pixels WITHOUT the correlated clumping a 25-sample hat-kernel average leaves behind: every output
+    pixel is one neighbour's real value, never a blend, so edges and star profiles survive."""
+    import numpy as np   # local: the slow-path callers hold numpy as _np (lazy import), the fast path as np - one name that works from both
+    a = np.frombuffer(buf8, dtype=np.uint8).reshape(hpx, wpx, 3)   # bytearray buffer is writable, so the view writes straight back into it
+    P = np.pad(a, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    from numpy.lib.stride_tricks import sliding_window_view
+    win = sliding_window_view(P, (3, 3), axis=(0, 1))   # (h, w, 3ch, 3, 3) - window axes appended last; a view, no copy until the median sorts
+    a[...] = np.median(win, axis=(3, 4))
+
+
+def _fits_postmedian(buf8: bytearray, wpx: int, hpx: int) -> None:
+    """v2.8rc6 shared post-stretch grain tail: fits_median first (isolated speckle), then fits_grain_smooth (gated box mean) on its output.
+
+    Both knobs off = the v2.8rc3 contract exactly (median alone, or nothing), so every existing render stays byte-for-byte until a key is written."""
+    try: _med_on = int(CONFIG.get("fits_median", 0)) > 0
+    except (TypeError, ValueError): _med_on = False
+    if _med_on: _fits_median3(buf8, wpx, hpx)
+    try: _gs = float(CONFIG.get("fits_grain_smooth", 0))
+    except (TypeError, ValueError): _gs = 0.0
+    if _gs == _gs and 1.0 <= _gs <= 64.0:   # NaN + range guard at the use site, same belt-and-braces as every other knob here
+        if not getattr(_fits_postmedian, "_noted", False):
+            _fits_postmedian._noted = True
+            log.info("FITS preview applies gated 3x3 box mean on display bytes after the median - a pixel is averaged with its 8 neighbours ONLY while it sits within fits_grain_smooth byte levels of their mean, so flat sky/nebula glow smooths toward its local average while star cores, edges and bright structure (large deviation) are kept untouched; value = gate width in byte levels (1 = dead-flat only, 24-32 balanced, 64 aggressive), 0 = off")
+        _fits_sky_smooth(buf8, wpx, hpx, _gs)
+
+
+def _fits_sky_smooth(buf8: bytearray, wpx: int, hpx: int, thresh: float) -> None:
+    """v2.8rc6 knob fits_grain_smooth: in-place value-gated 3x3 box mean over the stretched bytes, all three channels filtered together.
+
+    Unlike the median (a selector - it halves independent noise but re-textures correlated grain into the same coarse mottling),
+    the mean actually averages: flat regions where every neighbour is within thresh levels drop their noise toward sigma/3,
+    while any window containing a star edge, filament or banding step fails the gate and keeps the original pixel -
+    so structure survives and only the grainy flat field is smoothed. Runs in display byte space AFTER the stretch, so nothing re-amplifies it."""
+    import numpy as np   # local: same one-name trick as _fits_median3
+    a = np.frombuffer(buf8, dtype=np.uint8).reshape(hpx, wpx, 3).astype(np.float32)
+    P = np.pad(a, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    from numpy.lib.stride_tricks import sliding_window_view
+    win = sliding_window_view(P, (3, 3), axis=(0, 1))
+    m = win.mean(axis=(3, 4))   # (h, w, 3ch) local mean incl. the centre pixel itself (1/9 weight - residual correlation is bounded)
+    out = np.where(np.abs(a - m) <= thresh, m, a)
+    buf8[:] = np.floor(out + 0.5).astype(np.uint8).tobytes()   # a is a float32 COPY (astype), so the result must be cast back to uint8 and written into buf8 explicitly - tobytes() of the float32 array would be 4x too long and PIL would silently read raw float memory
 
 
 def _fits_poststretch(buf8: bytearray, wpx: int, hpx: int, nch: int) -> None:
@@ -455,6 +671,14 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                         med_est = _samp[len(_samp)//2] if len(_samp) >= 3 else lo_all
                         hi_ref = (_samp[-100:] if len(_samp) >= 3 else list(finite))[len(_samp[-100:])//2]   # ...the white point is now the MEDIAN of the ~100 brightest sampled values instead of the single hottest pixel, so one saturated sensor cell can no longer own the entire stretch range and crush everything below it...
                         if hi_ref <= med_est: hi_ref = hi_raw   # ...degenerate bimodal frames where that robust ceiling fails to clear its own black point fall back to raw max rather than divide by zero inside byte_of's log/asinh denominator; flat frames still land lo==hi and keep the mid-gray contract
+                        _bpq = CONFIG.get("fits_black_point", 0.5)   # v2.8rc5: black-point dial - a quantile into this very sorted sample (same draw, no extra scan): 0 = min, 0.5 = median, 1 = max
+                        try: _bpq = min(1.0, max(0.0, float(_bpq)))
+                        except (TypeError, ValueError): _bpq = 0.5
+                        black_pt = _samp[min(len(_samp) - 1, max(0, int(_bpq * (len(_samp) - 1))))] if len(_samp) >= 3 else med_est
+                        if black_pt >= hi_ref:
+                            # v2.8rc5: the white point is the MEDIAN of the top-100, so a dial pushed near 1.0 lands at or above it (sample max >= that median by construction) - instead of snapping the black point back to the median (which made 1.0 a no-op), RAISE the effective ceiling to one ADU over the dial value: everything below the brightest sample then reads pure black, exactly the "1 = top 4096 of black" contract
+                            if hi_ref > lo_all: hi_ref = black_pt + 1.0
+                            else: black_pt = med_est   # flat frame (lo==hi) - keep the mid-gray contract untouched
                     astro = (bzero != 0.0 or bscale != 1.0) and hi_ref > lo_all and hi_ref > max(med_est, 1e-9) * 3   # bias/scale-corrected sensor frame carrying real signal well above its background plateau -> astronomical log stretch; plain science data without BZERO/BSCALE (or a flat dark/bias calibration frame where everything equals the median) keeps the old linear min..max contract exactly
                     stretch_curve = {"linear": 0, "log": 1, "asinh": 2}.get(CONFIG.get("fits_stretch", "auto"), (1 if astro else 0))   # v2.8rc3: FITS preview curve - an explicit config name forces its curve regardless of bias detection; a missing/unknown value falls back to auto which is today's log-if-astro-else-linear byte for byte
                     asinh_alpha = CONFIG.get("fits_asinh_alpha", 50.0)   # v2.8rc3: arcsinh strength alpha in stretched = asinh(alpha*u)/asinh(alpha) - larger lifts faint nebulosity harder toward mid-gray (astro reference values run ~10-100), smaller stays closer to linear; validated once at config load so this is a plain trust-read here
@@ -463,7 +687,7 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                         if stretch_curve == 0:           # plain linear min..max with the zero-signal floor, exactly as before for non-astro data and whenever linear is forced
                             u = (v - lo_all) / (hi_ref - lo_all)
                             return min(255, max(0, int(u * 255 + 0.5))) if v >= lo_all else 0
-                        u = (v - med_est) / (hi_ref - med_est)   # v2.8rc3 full revert on his request: back to the original rc2 contract byte for byte - sky-median black point, absolute-max white point; every v2.8rc3 stretch addition (percentile floor, robust top-100 white point) is gone so only decode + debayer + this plain stretch runs
+                        u = (v - black_pt) / (hi_ref - black_pt)   # v2.8rc5: the black point is now the fits_black_point quantile of the sample (0.5 = the sky median = the old contract byte for byte); the white point stays the robust top-100 median
                         if u <= 0.0: return 0
                         if stretch_curve == 1:           # logarithmic knee at ~8% of the median..max span - lifts nebula cores/galaxy brightnesses toward white instead of letting a saturated star spike dominate and wash everything else near-black
                             t = _math.log1p(u / 0.08) / _math.log1p(1.0 / 0.08)
@@ -517,6 +741,12 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                             if best_s is not None and best_gap >= tol:
                                 seam_blk = best_s    # interface found in pixel content itself, not at a hard-coded fraction; his ground-truth measurement put this boundary at output col ~497/498 and both uploads resolve to pair 500 - the demosaic split below consumes it directly
                         map_b = corner_offs(bayerpat[2]+bayerpat[3]+bayerpat[0]+bayerpat[1]) if seam_blk is not None else None    # the measured discontinuity swaps ROW parity (panels stitched with an odd row offset), so the right region's true pattern is the declared one with its two rows exchanged: TL<->BL and TR<->BR, i.e. chars 0<->2 and 1<->3 - GRBG becomes BGGR exactly, nothing else changes
+                        if _np is not None:   # v2.8rc5: optional numpy fast path - same pipeline vectorized; any failure falls through to the untouched pure-python loops below
+                            try:
+                                if _fits_bayer_np(_np, vals, nax1, nax2, w2, h2, xbayroff, ybayroff, map_a, map_b, seam_blk, lo_all, black_pt, hi_ref, stretch_curve, asinh_alpha, (bzero or bscale != 1.0) and bitpix not in (-32, -64), dst):
+                                    return True
+                            except Exception:
+                                log.warning("fits numpy fast path failed - falling back to pure-python loops")
                         rgb_f = [0.0] * (w2 * h2 * 3)   # v2.8rc3 fix: demosaic lands in physical-signal FLOAT space first instead of straight into stretched bytes - the median denoise has to run on true R/G/B channel planes BEFORE byte_of, because a raw-Bayer-space window mixes channels (the washed-color / crushed-contrast defect), and filtering AFTER stretch would also eat point sources out of 8-bit data
                         for out_idx in range(w2 * h2):
                             m = map_b if (map_b is not None and (out_idx % w2) >= seam_blk) else map_a    # every output column at/after the measured interface demosaics with the row-flipped corner offsets, everything before keeps the declared ones - his x:0..497 good / 498-onwards film measurement maps onto exactly this split
@@ -554,10 +784,16 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                             if pool:
                                 _p_sorted = sorted(pool)   # v2.8rc3 his call - one sort feeds everything below: median black point AND aggressive-max ceiling off the same ordered list, no second scan...
                                 med_est = _p_sorted[len(_p_sorted)//2]    # ...pooled post-subtract median stays the new black point; a fully flat subtracted frame lands on lo==hi and still falls out mid-gray through byte_of's unchanged check
+                                _bpq2 = CONFIG.get("fits_black_point", 0.5)   # v2.8rc5: same dial re-read here - this branch can run on frames where the pre-Bayer stats block never defined _bpq (all-NaN guard path), so it parses locally instead of trusting the outer scope
+                                try: _bpq2 = min(1.0, max(0.0, float(_bpq2)))
+                                except (TypeError, ValueError): _bpq2 = 0.5
+                                _bp2 = _p_sorted[min(len(_p_sorted) - 1, max(0, int(_bpq2 * (len(_p_sorted) - 1))))]
                                 _rb_pool = [rgb_f[i*3+ch] for ch in (0, 2) for i in range(0, w2*h2, step)]   # v2.8rc3 - the white-point tail must be fitted off RED/BLUE residuals ONLY: pooling the boosted green plane into hi_ref made numerator and denominator scale by fits_green_boost together so every value from 0.1 to 3.5 rendered byte-identical (his "still the same, too green at all of them" report) - R/B alone can never chase a gain applied to G...
                                 _rb_sorted = sorted(_rb_pool)   # ...one extra bounded sort per render is nothing against the 8M-pixel demosaic loops already paid here
                                 hi_ref = _rb_sorted[-100:][(min(len(_rb_sorted), 100)) // 2]   # ...and the residual's white point is the MEDIAN of the ~100 brightest RED/BLUE values - lifted greens overshoot it into honest byte-clipping instead of dragging the ceiling up with them, so his fits_green_boost dial finally moves the picture one step per value - one blown star can no longer stretch the whole range out and starve the nebulosity below it; index stays INSIDE the tail itself (min(n,100)//2) - an offset computed against the full list length would walk far past the end of a 100-element slice on any real image
                                 if hi_ref <= med_est: hi_ref = _p_sorted[-1]   # ...same degenerate-frame fallback as the pre-msub pass, raw max taken from this very sorted list
+                                med_est = _bp2   # v2.8rc5: dial re-applied AFTER the R/B white-point refit - the refit would otherwise overwrite it; the dial value IS the black point at every position, and at/above the white point the ceiling is raised one ADU over it (mirror of the fast-path rule)
+                                if hi_ref <= med_est and hi_ref > lo_all: hi_ref = med_est + 1.0
                                 lo_all = _p_sorted[0]    # reassigned in this same function scope so byte_of's closure reads the fresh values at call time - no second mapper to maintain (min == first element of the sort already done above)
                         _fmed_raw = CONFIG.get("fits_float_median", 0)   # v2.8rc3 gate widened per his sweep confusion - he wrote :3 expecting more-on and the old (1, True) guard read that as silently OFF instead; any positive integer now enables exactly the same single-strength CC pass (it has no strength dimension to scale), zero/negative/junk stays off
                         try: _fmed_raw = int(_fmed_raw)
@@ -566,6 +802,14 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                         if fmed_on and (bzero or bscale != 1.0) and bitpix not in (-32, -64):   # per-channel 3x3 median on the demosaiced FLOAT planes, same gate the grayscale path above uses - a hot pixel is one channel's spike sitting inside that channel's OWN neighbourhood, so removing it here never touches the other two channels' color and dynamic range (contrast for the stretch) stays un-crushed
                             for ch in range(3):
                                 med_f = [0.0] * (w2 * h2)   # per-channel scratch plane, preallocated like every other buffer here
+                                mad_sigma = 0.0   # Proposal A: whole-frame robust noise sigma for THIS channel, computed once per pass - a window's own eight-sample sigma can be inflated by sky noise and then wave that noise right through its own gate, so the frame-wide scale is the referee
+                                if msub_on:   # ...sampled from the POST-subtract planes (raw pre-subtract would carry the sky pedestal into the scale) - but rc4 fix: the subtraction floors ~50% of residuals at exactly 0.0, so a plain median of the sample AND of |x-0| both land on 0.0 -> mad_sigma was literally zero on every real frame, the cap never bound and Proposal A was a no-op (measured: 0.00% verdict change on the 0083 fixture). Sample only the positive sky-noise tail instead: its median is a real noise level, its MAD a real sigma.
+                                    _fs = max(1, (w2 * h2) // 4096)   # grid-stride sample like the msub pass above - a few thousand points is all a noise scale needs to know, stdlib sorted() only per this file's contract
+                                    _nz = [x for x in sorted(rgb_f[i*3+ch] for i in range(0, w2*h2, _fs)) if x > 0.0]   # drop the zero floor - it is clipped sky, not noise
+                                    if len(_nz) >= 64:   # a genuinely flat frame keeps mad_sigma at 0.0 and the gate falls back to plain sig as before
+                                        _m0 = _nz[len(_nz)//2]
+                                        _dev = sorted(abs(x - _m0) for x in _nz)
+                                        mad_sigma = _dev[len(_dev)//2] * 1.4826   # same MAD-to-sigma constant the smooth pass below already uses - one noise measure, one style, no numpy
                                 for oy in range(h2):
                                     y0 = (oy - 1) * w2 if oy > 0 else oy * w2       # clamped edge rows on the OUTPUT grid - boundary pixels get a degenerate window of their own row never an out-of-bounds read, exactly like the grayscale pass
                                     y1 = oy * w2
@@ -581,8 +825,9 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                                         m8 = (n0+n1+n2+n3+n4+n5+n6+n7) * 0.125    # ...their plain mean is the local level smooth content would put in the centre...
                                         ssq = ((n0-m8)*(n0-m8)) + ((n1-m8)*(n1-m8)) + ((n2-m8)*(n2-m8)) + ((n3-m8)*(n3-m8)) + ((n4-m8)*(n4-m8)) + ((n5-m8)*(n5-m8)) + ((n6-m8)*(n6-m8)) + ((n7-m8)*(n7-m8))
                                         sig = (ssq * 0.125) ** 0.5             # ...pure-stdlib RMS spread of the eight - flat residual sky stays near zero while any real star or nebula gradient inflates it, and no numpy anywhere as per this file's contract...
-                                        if abs(cur8 - m8) <= max(4.0, 3.0 * sig):   # cosmetic-correction doctrine exactly as he originally specced it: a pixel is replaced ONLY when its deviation beats BOTH a four-residual-ADU floor (post-subtraction signal lives in small numbers now) AND three local sigmas...
-                                            med_f[y1 + ox] = cur8              # ...so every coherent value - nebulosity steps, star cores sitting on their elevated neighbourhoods, his measured boxes - keeps its exact number and its correlation with the pixels around it; that correlation is precisely what the old unconditional median destroyed (his "adds more noise" report)
+                                        _thr = min(sig, mad_sigma) if mad_sigma > 1e-9 else sig   # Proposal A cap: the per-window local sigma may only SHRINK the gate - a noisy sky window can no longer inflate its own threshold past the frame-wide noise scale, while a quiet low-noise region keeps its original tight threshold untouched; degenerate MAD (perfectly flat frame) falls back to the original plain local sigma so nothing regresses
+                                        if abs(cur8 - m8) <= max(4.0, 1.5 * _thr):   # rc4 strength pass: 3.0x sigma only caught hard outliers so the cap alone was almost invisible - at 1.5x the gate now actually reclaims the sky-noise grain (roughly the 1-sigma band) while the four-residual-ADU floor still shields quiet flat regions and the mad cap still stops noisy windows from widening their own gate...
+                                            med_f[y1 + ox] = cur8              # ...so every coherent value - nebulosity steps, star cores sitting on their elevated neighbourhoods, his measured boxes - keeps its exact number and its correlation with the pixels around it; star gradients inflate sig in BOTH tests so structure survives, only lone noise spikes on flat sky get swapped for the window median
                                         else:
                                             med_f[y1 + ox] = sorted((n0,n1,n2,n3,n4,n5,n6,n7))[3]   # median of an even eight-sample window is the lower-middle element (index three) - same centre-of-nine semantics as the old pass, one sample shorter because the centre sits outside its own test now   # ...a lone hot pixel among flat neighbours has near-zero sigma, so even tens of ADU clear both bars and it takes the MEDIAN of its eight same-channel neighbours instead - structure survives, spikes die, color identity intact
                                 for i in range(w2 * h2): rgb_f[i*3 + ch] = med_f[i]   # channel written back interleaved once per pass instead of pixel-by-pixel inside the window loop (that would triple the inner-loop index math)
@@ -612,7 +857,7 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                                 sig_max = max(sig_max, dev[len(dev)//2] * 1.4826)   # ...MAD times 1.4826 is the normal-scale sigma; noisiest channel wins so all three planes share one consistent smoothing reach
                             s_eff = (sig_max if sig_max > 1e-9 else 1.0) * _sm_v   # straight logic per his green_boost call: value ONE means exactly the auto-calculated strength from THIS frame's own pixels, x means x-times that averaging reach before an edge starts gating neighbours off; dead-flat frames floor at one ADU so the math stays defined (all-zero differences already weigh full and render unchanged)
                             npix = w2 * h2
-                            if npix > 2_000_000 and w2 >= 8 and h2 >= 8:   # pure-Python cost guard - an eight-million-pixel frame pays minutes for a full-res window pass, so large frames first box-average down to a stride-4 grid where the same bilateral runs in seconds; small frames smooth at native resolution untouched
+                            if npix > 8_000_000 and w2 >= 8 and h2 >= 8:   # pure-Python cost guard - v2.8RC3: was 2M, which a plain 3856x2180 sensor frame just tripped AFTER the half-res demosaic (1928x1090 = 2.1M), box-averaging it down to a 482x272 miniature on the big card; the gate pass above already runs a 3x3 median over this same 2.1M grid in one render without complaint, so the real downscale threshold is 8M pixels - only 8K-class sensors pay minutes here and get the stride-4 grid; everything else smooths at the full half-res demosaic grid end-to-end
                                 wq = (w2 - 4) // 4 + 1
                                 hq = (h2 - 4) // 4 + 1
                                 _sf = [0.0] * (wq * hq * 3)
@@ -657,6 +902,7 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                                 _s8[i*3+1] = byte_of(_new[i*3+1])
                                 _s8[i*3+2] = byte_of(_new[i*3+2])   # R/G/B in the exact order PIL's RGB mode expects, no post-conversion channel shuffle needed
                             _fits_poststretch(_s8, wq, hq, 3)   # stage-2 display-space passes run on the smoothed grid too so a hand-set denoise/contrast value behaves identically regardless of which variant renders
+                            _fits_postmedian(_s8, wq, hq)   # v2.8rc6 fits_median + fits_grain_smooth twin on the smoothed-grid exit - same knob, same bytes, both slow-path exits and the fast path agree
                             im = Image.frombytes("RGB", (wq, hq), bytes(_s8))
                             rgb = im   # no width-cap resize needed: downsampling already lands below the 1920 cap and small native-res frames are far below it - the browser card stretches whatever this PNG carries exactly like every other preview
                             rgb.save(dst, "PNG")
@@ -667,6 +913,7 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                             rgb8[i*3+1] = byte_of(rgb_f[i*3+1])
                             rgb8[i*3+2] = byte_of(rgb_f[i*3+2])    # R/G/B in the exact order PIL's RGB mode expects, no post-conversion channel shuffle needed
                         _fits_poststretch(rgb8, w2, h2, 3)   # v2.8rc3 stage-2 (non-linear): green cap toward (R+B)/2 -> thresholded median denoise -> S-curve contrast LUT -> saturation lift, all in display byte space AFTER the stretch - his filter-order rule 2; every op is a no-op when its config knob reads 0 so plain frames stay byte-for-byte
+                        _fits_postmedian(rgb8, w2, h2)   # v2.8rc6 fits_median + fits_grain_smooth twin on the full-res slow-path exit
                         im = Image.frombytes("RGB", (w2, h2), bytes(rgb8))
                         rgb = im
                         if w2 > 1920:
@@ -1623,6 +1870,24 @@ def load_config() -> dict:
     except ValueError as e:  # v2.6RC1: a syntax error in his own file silently disabled EVERY other param - show the exact spot
         log.warning("config.json is not valid JSON (%s); using built-in defaults", e)
         raw = {}
+    # v2.8rc6: FITS knobs live in fits_config.json next to config.json - merged over the main file per key,
+    # so an old config.json with fits_* still boots, but the side file is the single place to tune them
+    try:
+        with open(FITS_CONFIG_PATH, encoding="utf-8") as f:
+            fits_raw = json.load(f)
+        if not isinstance(fits_raw, dict):
+            log.warning("fits_config.json is not a JSON object; ignoring it")
+            fits_raw = {}
+    except OSError:
+        fits_raw = {}   # absent is normal - main config or built-in defaults apply
+    except ValueError as e:
+        log.warning("fits_config.json is not valid JSON (%s); ignoring it", e)
+        fits_raw = {}
+    if fits_raw:
+        _stray = sorted(k for k in raw if k.startswith("fits_"))
+        if _stray:
+            log.warning("fits_* keys in config.json are superseded by fits_config.json: %s", ", ".join(_stray))
+        raw = {**raw, **fits_raw}
     host = str(raw.get("host", "")).strip() or "0.0.0.0"
     try:
         port = int(raw.get("port", 8000))
@@ -1733,6 +1998,49 @@ def load_config() -> dict:
     if fits_denoise is None or not (0 <= fits_denoise <= 254):   # int() truncates a fractional number silently - acceptable for a display knob; out-of-range junk degrades to the default with a console note
         log.warning("invalid 'fits_denoise' in config.json; using 0")
         fits_denoise = 0
+    # v2.8rc5: these six keys were consumed by CONFIG.get() inside the FITS pipeline but never copied into the returned dict below - the parser is a whitelist, so every one of them silently read its DEFAULT at render time no matter what config.json said (the Proposal A gate, the smooth pass and the green-boost dial were all permanently stuck at their defaults)
+    fits_float_median = raw.get("fits_float_median", 0)   # Proposal A pre-stretch median gate enable (any positive int on, 0/junk off - the gate itself only tests > 0)
+    try: fits_float_median = int(fits_float_median)       # tolerate "1" written as a string like every other knob here
+    except (TypeError, ValueError): fits_float_median = 0
+    fits_green_boost = raw.get("fits_green_boost", 1.0)   # green balance multiplier; 1.0 (or absent) = auto-calculated neutral balance, the code multiplies that baseline
+    try: fits_green_boost = float(fits_green_boost)
+    except (TypeError, ValueError): fits_green_boost = None
+    if fits_green_boost is None or fits_green_boost != fits_green_boost or not (0.0 <= fits_green_boost <= 8.0):   # NaN + range guard; the pipeline caps the product at 8x anyway
+        log.warning("invalid 'fits_green_boost' in config.json; using 1.0")
+        fits_green_boost = 1.0
+    fits_green_cap = raw.get("fits_green_cap", 0.0)       # dormant stage-2 post-stretch neutral pull-back, [0..1]
+    try: fits_green_cap = float(fits_green_cap)
+    except (TypeError, ValueError): fits_green_cap = None
+    if fits_green_cap is None or fits_green_cap != fits_green_cap or not (0.0 <= fits_green_cap <= 1.0):
+        log.warning("invalid 'fits_green_cap' in config.json; using 0.0")
+        fits_green_cap = 0.0
+    fits_med_subtract = raw.get("fits_med_subtract", 1)   # per-channel sky-median subtraction before stretch; default ON (1) as today - write 0 to disable
+    try: fits_med_subtract = int(fits_med_subtract)
+    except (TypeError, ValueError): fits_med_subtract = 1
+    fits_smooth = raw.get("fits_smooth", 0)               # linear-space edge-preserving hat-kernel smooth strength before stretch; 0 = off, the pipeline guards 0..16 itself
+    try: fits_smooth = float(fits_smooth)                 # tolerate a decimal-string like every other knob here
+    except (TypeError, ValueError): fits_smooth = None
+    if fits_smooth is None or fits_smooth != fits_smooth or not (0.0 <= fits_smooth <= 16.0):
+        log.warning("invalid 'fits_smooth' in config.json; using 0.0")
+        fits_smooth = 0.0
+    fits_wide5 = raw.get("fits_wide5", 0)                 # 5x5 wide blend variant of the smooth pass; any positive int (or bare true) on, 0/junk off
+    try: fits_wide5 = int(fits_wide5)
+    except (TypeError, ValueError): fits_wide5 = 0
+    fits_median = raw.get("fits_median", 0)               # v2.8rc3: 3x3 order-statistic median over the stretched bytes; any positive int on, 0/junk off - kills isolated grain without the wide-kernel clumping
+    try: fits_median = int(fits_median)
+    except (TypeError, ValueError): fits_median = 0
+    fits_grain_smooth = raw.get("fits_grain_smooth", 0)   # v2.8rc6: value-gated 3x3 box mean over the stretched bytes; 0 = off, positive = gate width in byte levels (1 = dead-flat only, 24-32 balanced, 64 aggressive) - averages correlated grain the median cannot touch, gated so stars/edges survive
+    try: fits_grain_smooth = float(fits_grain_smooth)     # tolerate a decimal-string like every other knob here
+    except (TypeError, ValueError): fits_grain_smooth = 0.0
+    if fits_grain_smooth != fits_grain_smooth or not (0.0 <= fits_grain_smooth <= 64.0):
+        log.warning("invalid 'fits_grain_smooth' in config.json; using 0.0")
+        fits_grain_smooth = 0.0
+    fits_black_point = raw.get("fits_black_point", 0.5)   # v2.8rc5: black-point dial 0..1 - a QUANTILE into the same sorted 4096-sample the median comes from: 0 = sample min (nothing clips, sky noise renders as its own gray), 0.5 = the median (today's contract, the default), 1 = sample max (everything below the brightest sample reads pure black); clamped, junk/NaN falls back to 0.5
+    try: fits_black_point = float(fits_black_point)
+    except (TypeError, ValueError): fits_black_point = None
+    if fits_black_point is None or fits_black_point != fits_black_point or not (0.0 <= fits_black_point <= 1.0):
+        log.warning("invalid 'fits_black_point' in config.json; using 0.5")
+        fits_black_point = 0.5
     pass_sup = str(raw.get("pass_supervisor", "") or "").strip()   # v2.6RC1: supervisor delete key
     if pass_sup and not pass_full:
         # v2.6RC1: a supervisor-only board stays OPEN - anonymous acts as full, /delete still needs the key
@@ -1751,6 +2059,16 @@ def load_config() -> dict:
             "fits_contrast": fits_contrast,   # v2.8rc3: post-stretch S-curve contrast (0 = off / identity remap)
             "fits_color_boost": fits_color_boost,   # v2.8rc3: saturation lift on stretched RGB bytes (0 = colors byte-identical)
             "fits_denoise": fits_denoise,   # v2.8rc3: thresholded byte-space median denoise threshold in levels (0 = off)
+            # v2.8rc5: the six keys that were being dropped at parse time - now they actually reach the pipeline
+            "fits_float_median": fits_float_median,   # Proposal A pre-stretch median gate (0 = off, >0 = on)
+            "fits_green_boost": fits_green_boost,   # green balance multiplier (1.0 = auto-calculated neutral)
+            "fits_green_cap": fits_green_cap,   # dormant stage-2 neutral pull-back [0..1]
+            "fits_med_subtract": fits_med_subtract,   # per-channel sky-median subtraction before stretch (1 = on)
+            "fits_smooth": fits_smooth,   # linear-space edge-preserving smooth strength (0 = off, 0..16)
+            "fits_wide5": fits_wide5,   # 5x5 wide blend variant of the smooth (0 = off)
+            "fits_median": fits_median,   # 3x3 median over stretched bytes (0 = off)
+            "fits_grain_smooth": fits_grain_smooth,   # gated 3x3 box mean over stretched bytes (0 = off, 1-64 = gate width in byte levels)
+            "fits_black_point": fits_black_point,   # black-point quantile 0..1 (0.5 = median = today's contract)
             "pass_supervisor": pass_sup}
 
 
@@ -1793,16 +2111,6 @@ def ensure_default_config() -> None:
                            "pass_full_access": "", "pass_read_only": "",
                            # v2.6RC1: rotation/file_preview 1 = today's behaviour; pass_supervisor empty = no supervisor role
                            "rotation": 1, "file_preview": 1,
-                           # v2.8rc3: FITS preview stretch - auto keeps bias-detect log/linear; set asinh/log/linear to force a curve
-                           "fits_stretch": "auto",
-                           # v2.8rc3: arcsinh strength (stretched = asinh(alpha*u)/asinh(alpha)); larger lifts faint nebulosity harder
-                           "fits_asinh_alpha": 50.0,
-                           # v2.8rc3: post-stretch S-curve contrast on display bytes, [0..1]; 0 = identity remap
-                           "fits_contrast": 0.0,
-                           # v2.8rc3: saturation lift b where c' = luma + (1+b)*(c-luma); 0 keeps colors byte-identical
-                           "fits_color_boost": 0.0,
-                           # v2.8rc3: thresholded median denoise on stretched bytes - replace a pixel only when it deviates from its same-channel 3x3 median by more than this many levels; 0 = off
-                           "fits_denoise": 0,
                            "pass_supervisor": ""}
                 json.dump(payload, f, indent=2)
             else:
@@ -1812,7 +2120,39 @@ def ensure_default_config() -> None:
         log.warning("could not create config.json (%s); using built-in defaults", e)
 
 
+def ensure_default_fits_config() -> None:
+    """v2.8rc6: the fits_* knobs moved out of config.json into fits_config.json - a missing one is written out with the
+    user-validated working baseline so a fresh install previews FITS the same way out of the box. Never touches an existing file."""
+    if os.path.isfile(FITS_CONFIG_PATH):
+        return
+    payload = {
+        # working baseline (v2.9.0 user-validated): asinh 50 stretch, gentle green balance, no denoise passes,
+        # light edge-preserving smooth, black point at the 55th percentile of the sky sample; S-curve contrast
+        # stays 0 (off) and per-channel sky-median subtraction stays on - both documented in FITS_CONFIG.md
+        "fits_stretch": "asinh",
+        "fits_asinh_alpha": 50,
+        "fits_contrast": 0,
+        "fits_color_boost": 1,
+        "fits_green_boost": 0.95,
+        "fits_green_cap": 0,
+        "fits_denoise": 0,
+        "fits_float_median": 0,
+        "fits_median": 0,
+        "fits_med_subtract": 1,
+        "fits_smooth": 0.55,
+        "fits_grain_smooth": 64,
+        "fits_wide5": 0,
+        "fits_black_point": 0.55}
+    try:
+        with open(FITS_CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        log.info("no fits_config.json found; wrote %r with the working baseline", FITS_CONFIG_PATH)
+    except OSError as e:
+        log.warning("could not create fits_config.json (%s); using built-in defaults", e)
+
+
 ensure_default_config()
+ensure_default_fits_config()
 if not os.path.isfile(CHAT_PATH):  # v1.16.x: first run leaves an empty board file behind
     try:
         with open(CHAT_PATH, "w", encoding="utf-8"):
@@ -4631,7 +4971,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot { overflow-x: hidden; }        /* v2.6rc2: narrow variant = vertical scroll ONLY; oversized line ends clip at the card edge exactly like small cards do */
 /* v2.6rc2: image attachments in the big card - the span becomes block so a photo can't ride an inline baseline, and every raster fits the card width (height follows its own aspect) instead of overflowing it or staying stuck at its natural size */
 .tb-zoom-wrap .attach-img { display: block; margin: 0 auto; max-width: 100%; }
-.tb-zoom-wrap img.preview { display: block; margin: 0 auto; max-width: 100%; height: auto; box-sizing: border-box; }
+.tb-zoom-wrap img.preview { display: block; margin: 0 auto; width: 100%; height: auto; box-sizing: border-box; }   /* v2.8rc5: definite width, not just a max - the FITS smooth/gate pass renders big frames at half resolution (1928x1090 for a 3856x2180 sensor), and max-width only SHRINKS wider images, so the half-res PNG floated at its native size instead of filling the card; width:100% restores the v2.6rc2 "images always use the wide variant, stretched to the card" rule for every raster (browser upscale is smooth, aspect preserved by height:auto) */
 .tb-zoom-wrap .preview-slot video { max-height: none; height: calc(100vh - 160px); }   /* v2.6rc2: player fills the big card's content height instead of floating at its 320px small-card cap - letterboxing absorbs any aspect mismatch; audio stays a bar */
 .tb-zoom-wrap .preview-slot[data-type="rtf"] canvas { display: block; margin: 0 auto; width: 100%; height: auto; }   /* v2.6rc2 fix: definite width, not just a max - rtfjs canvases narrower than the card stretched to fill it (slight upscale, aspect preserved) instead of floating centred in gaps */
 .tb-zoom-wrap .preview-slot pre { max-height: none; overflow: visible; }

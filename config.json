@@ -9,7 +9,7 @@
   "file_preview": 1,
   "slow_upload": 0,
   "pass_supervisor": "ovip",
-  "pass_full_access": "pivo", 
+  "pass_full_access": "pivo",
   "pass_read_only": "",
   "debug": 0
 }

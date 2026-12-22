@@ -2,6 +2,30 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.9.0] - 2026-12-22
+
+Closes the 2.8.0 RC1–RC6 line (vector/bitmap previews + astronomy FITS) and the 2.7.0 tuning tail (spreadsheet borders/fills, code-highlighting extensions, archive tree line-spacing); one combined entry because 2.8.0 was never sealed on its own.
+
+### Added
+- **Astronomy FITS previews (`.fit` / `.fits`)** — a pure-stdlib reader (numpy fast path with a Python fallback) renders uncompressed FITS straight onto the card: `BAYERPAT` Bayer demosaic (GRBG and friends), int16 decoded through its two's-complement `BZERO` bias, and pixels always starting at the 2880-byte block boundary after the `END` card (the NINA header-pad fix — a C# writer that skipped the ASCII padding used to shear the whole mosaic by exactly 1000 pixels). The render pipeline is a full astro stack: per-channel sky-median subtraction, quantile black point, asinh stretch, green/violet balance, saturation lift, S-curve contrast and a value-gated grain smoother — every stage a config knob.
+- **`fits_config.json` side file** — all 14 `fits_*` knobs moved out of `config.json` into their own file so the main config stays clean for board/server tuning; a missing file is written out with the user-validated working baseline, a stray `fits_*` key left in `config.json` is superseded per key with a startup warning, and the whole tuning story is documented in **FITS_CONFIG.md** (restart + delete `_cache/fits/*.png` after edits).
+- **Camera RAW previews** — `.nef` / `.cr2` / `.nef`-style RAW and Nikon `.nrw` render through a lazy `rawpy` import (hidden-import friendly, zero dependency when absent), same hidden-import contract as the other preview libraries.
+- **Vector + bitmap preview batch** — `.psd` / `.tif` / `.tiff` / `.tga` / `.pcx` route through Pillow into the PNG cache; `.ai` / `.eps` files whose head sniffs `%PDF-` go straight to pdf.js; `.dxf` renders client-side through a vendored `dxf-viewer.min.mjs` (three 0.186 bundled inside) with proper WebGL lifecycle cleanup.
+- **Multi-sheet xlsx/ods/xlsm sheet picker on the big card** — workbooks with more than one sheet get a dropdown (big card only) to switch the rendered sheet; every sheet keeps the full border/font/fill formatting, not just the first one.
+- **Cell border + style rendering for xlsx/ods** — real border lines (solid / dashed / dotted / medium / thick / double, per-edge) drawn from the file's own `fo:border-*` and xlsx border elements, colour taken from the font colour so dark themes stay readable; basic bold/italic/underline plus font size/colour and cell fill colours survive into the table; conditional-format fills are ignored by design.
+- **Code-highlighting extensions** — `.properties` and `.http` join the Prism set; the XML-dialect family `.xslt` / `.xsl` / `.xsd` / `.rss` / `.atom` / `.config` / `.b2mml` / `.wsdl` / `.resx` rides the same markup grammar as `.xml`; `.md` keeps its old-style header font sizes with highlighting colours merged in.
+- **Archive tree line-spacing fix** — `├─` / `└─` rows render at zero line gap with the connector glyph nudged 2px so the tree stays connected without overlapping the neighbouring line.
+
+### Fixed
+- **NINA-style FITS header padding** — pixel data now starts at the 2880-byte block boundary following `END` instead of right after the last header card, fixing the ~25% circular shear on the 3856-wide NGC 7000 mosaics; `BAYERPAT` is parsed from both quoted and padded header values.
+- **16-bit signed decode** — `BZERO` is added in a wider dtype instead of int16 math, so saturated 12-bit sensor values (65520) no longer wrap negative and punch black holes in every bright star.
+- **xlsx/ods border fidelity** — missing edge lines between adjacent cells, the ODS empty-first-column gap (column A now collapses to minimal width like Excel), and the ODS right-side border fall-apart on wider rows are all resolved; the two-big-card scrollbars and the 30% left offset on ODT are gone, and ODT/PPTX big-card layouts zoom proportionally from the small-card geometry.
+- **HTML small-card preview** — renders at 50% scale, horizontally centred like the browser view, and the invisible dblclick overlay keeps working on both card sizes (text-selection I-beam toggle on the big card).
+
+### Notes
+- The FITS denoise topic was closed for this release: every denoise variant tested (median, float_median, grain_smooth 20-64, denoise, wide5) gave only worse results by eye — grain lives in the same midtone band as faint nebula texture after the asinh stretch. The working baseline is `asinh 50 / black_point 0.55 / grain_smooth 64 / smooth 0.55`, everything else off; the unsuccessful algorithm variants get cleaned out to a backup fork in the next release, which will carry only the parts that survived.
+- FITS tuning is internal release-testing for this version; the parameters and workflow are documented in FITS_CONFIG.md (README points there).
+
 ## [2.7.0] - 2026-11-26
 
 ### Added
