@@ -99,6 +99,9 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 | FITS `.fit/.fits`     | Bayer-demosaiced astro render (stdlib + numpy), tuned via `fits_config.json` — see [FITS_CONFIG.md](FITS_CONFIG.md) |
 | Camera RAW            | `.nef` / `.cr2` / `.nrw` / … via lazy rawpy import, same hidden-import contract                                     |
 | PSD/TIF/TGA/PCX       | Pillow-routed into the PNG cache; `.ai`/`.eps` with a `%PDF-` head go to pdf.js; `.dxf` via vendored dxf-viewer     |
+| Video `.mp4/.webm/…`  | native `<video>` player; a codec the browser can't decode degrades to a one-line note                               |
+| Audio `.mp3/.wav/…`   | native `<audio>` controls, same graceful degradation                                                                |
+| `.avi` / `.mkv` / …   | one metadata line (duration, codecs) via lazy pymediainfo; big card transcodes to webm through ffmpeg                 |
 
 Preview parsers are tiny local libraries served from the `libs/` folder next to app.py (pdf.js, mammoth, marked, rtfjs, SheetJS and prism-tb.min.js) — no external requests ever leave your network.
 

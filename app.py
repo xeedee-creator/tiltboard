@@ -102,6 +102,7 @@ import mimetypes
 import os
 import random
 import re
+import shutil  # v3.0.0RC1: shutil.which("ffmpeg") for the stage-3 transcode detection
 import socket
 import subprocess  # v2.4.x: WMF rasterization via Windows System.Drawing
 import sys
@@ -256,7 +257,7 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "2.8.1"  # v2.8.1: FITS detector vectorized to match pure-python twin; no config params needed for .fit/.fits
+VERSION = "3.0.0RC1"  # v3.0.0RC1: video/audio previews - native players + pymediainfo metadata + ffmpeg big-card transcode
 #                  v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login
 #                  button upgrades them to a full session with pass_full_access;
@@ -316,9 +317,13 @@ PREVIEW_TYPES = {
      ".properties": "code", ".http": "code",   # v2.7RC6: grammars were already vendored in prism-tb.min.js, only the extension routes were missing - Java properties + raw HTTP request/response exchange
     ".bat": "code", ".cmd": "code", ".sh": "code", ".bash": "code", ".toml": "code",
     ".html": "html", ".htm": "html",
-    ".mp4": "media", ".webm": "media",
+    ".mp4": "media", ".webm": "media", ".m4v": "media", ".mov": "media",   # v3.0.0RC1: m4v/mov join the native <video> set - h264 mov plays in Chrome/Edge, hevc mov degrades via the onerror fallback line
     ".ogg": "media", ".oga": "media", ".mp3": "media", ".wav": "media",
     ".flac": "media", ".m4a": "media", ".opus": "media", ".aac": "media",
+    # v3.0.0RC1 stage 2: containers browsers can't play inline - the card shows a pymediainfo metadata
+    # line (duration/codec/resolution) instead of a dead player; big card offers the ffmpeg transcode when present
+    ".avi": "mediainfo", ".mkv": "mediainfo", ".mka": "mediainfo", ".wma": "mediainfo",
+    ".mpg": "mediainfo", ".mpeg": "mediainfo",
     # v2.5: archive content listing (server-generated text - never extracted; .7z via lazy py7zr,
     # .rar via lazy rarfile, both with a libarchive fallback chain since rc4; cab/iso go direct
     # through pinned libarchive, msi through the stdlib _msi join - all degrade to one honest card line)
@@ -954,6 +959,63 @@ def _libarchive_entries(real: str):
             is_dir = bool(e.filetype.IFDIR)
             entries.append((nm, is_dir, 0 if is_dir else int(e.size)))
         return entries
+
+
+_media_meta_cache = {}   # v3.0.0RC1: (realpath, mtime) -> one-line metadata string; the mtime in the key makes it self-invalidating, no TTL needed
+MEDIAINFO_EXTS = (".avi", ".mkv", ".mka", ".wma", ".mpg", ".mpeg")   # v3.0.0RC1: the stage-2 containers - the /media/ transcode route's guard shares this one tuple
+
+
+def _media_meta(real: str, name: str) -> str:
+    """v3.0.0RC1 stage 2: one honest metadata line for the containers browsers can't play inline
+    (.avi/.mkv/.mka/.wma/.mpg/.mpeg) - the card shows this instead of a dead player; big card offers
+    the ffmpeg transcode (stage 3) when a binary is around.
+
+    pymediainfo is imported lazily INSIDE the function - the zero-dependency contract holds exactly
+    like py7zr/rarfile: a wheel-less board degrades to one honest line (plus a one-shot console
+    warning), and file_preview:0 never imports it because the route is never hit. MediaInfo.parse is
+    header metadata only - no frames are decoded. Returns a short text line, never raises."""
+    key = None
+    try:
+        key = (real, os.path.getmtime(real))
+        hit = _media_meta_cache.get(key)
+        if hit is not None:
+            return hit
+    except OSError:
+        key = None
+    line = None
+    no_lib = False
+    try:
+        from pymediainfo import MediaInfo   # lazy - the hidden-import contract, same as rawpy/py7zr
+        mi = MediaInfo.parse(real)
+        gen = next((t for t in mi.tracks if t.track_type in ("General", None)), None)
+        vid = next((t for t in mi.tracks if t.track_type == "Video"), None)
+        aud = next((t for t in mi.tracks if t.track_type == "Audio"), None)
+        parts = []
+        if gen and gen.duration:
+            ms = int(float(gen.duration))
+            parts.append("%02d:%02d:%02d" % (ms // 3600000, ms % 3600000 // 60000, ms % 60000 // 1000))
+        if gen and gen.overall_format:
+            parts.append(gen.overall_format)
+        if vid:
+            res = "%sx%s" % (vid.width, vid.height) if vid.width and vid.height else ""
+            codec = vid.format or "video"
+            parts.append(" ".join(x for x in (codec, res) if x))
+        if aud:
+            parts.append(aud.format or "audio")
+        if parts:
+            line = " | ".join(parts)
+    except ImportError:
+        no_lib = True
+        if not getattr(_media_meta, "_warned", False):   # one warning per process, never per render
+            _media_meta._warned = True
+            log.warning("media metadata unavailable - pymediainfo missing from interpreter; pip install pymediainfo (dev) or add collect_all('pymediainfo') to tiltboard.spec before exe rebuild")
+    except Exception as e:
+        log.warning("media metadata failed for %s - %r", name, e)   # full detail to server console; card stays short
+    if line is None:
+        line = "no metadata reader on this board (pymediainfo)" if no_lib else "no metadata for this file"
+    if key is not None:
+        _media_meta_cache[key] = line
+    return line
 
 
 def _office_text_listing(real: str, name: str, full: bool = False):
@@ -3731,6 +3793,10 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
         }
         continue;
       }
+      if (t === "mediainfo") {   // v3.0.0RC1 stage 3: the cloned <pre> metadata line survives cloneNode - only the big-card transcode probe needs re-arming (the small card never ran it)
+        if (window.__tbMediaTranscode) window.__tbMediaTranscode(slot);
+        continue;
+      }
       if (!(t === "text" || t === "archive" || t === "code" || t === "markdown")) continue;   // v2.7RC6 fix: code + markdown both hold raw source in <pre> and re-fetch the FULL file through the same Range path as plain text (md was never fetched here before - its big card stayed trimmed to ~20 lines, breaking the v2.6rc2 full-content contract)
       let pre = slot.querySelector("pre");
       (async () => {
@@ -4303,14 +4369,57 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   }
   function renderMedia(slot) {                            // video / audio: native inline playback
     /* v2.4.x: the old test only matched names containing the literal word "video." - every other .mp4
-       (e.g. my_movie.mp4) became an <audio> element and stayed silent; decide by real extension now */
+       (e.g. my_movie.mp4) became an <audio> element and stayed silent; decide by real extension now.
+       v3.0.0RC1: m4v/mov joined the video set, and every element carries an onerror line - a codec the
+       browser can't decode (hevc mov, exotic aac) degrades to one honest note instead of a dead player */
     var n = ((slot.dataset.url || "").split("/").pop() || "").toLowerCase();
-    var el = document.createElement(/\.(mp4|webm)$/.test(n) ? "video" : "audio");
+    var isVid = /\.(mp4|webm|m4v|mov)$/.test(n);
+    var el = document.createElement(isVid ? "video" : "audio");
+    if (isVid) el.setAttribute("playsinline", "");        // iOS Safari refuses fullscreen-locked inline playback without it
+    el.onerror = function () {                            // fired on container OR codec failure - one honest line, download link below stays untouched
+      if (slot.__tbMediaDead) return;                     // already degraded once
+      slot.__tbMediaDead = true;
+      slot.textContent = "(not playable in this browser - download below)";
+    };
     el.src = slot.dataset.url;
     el.controls = true;                                   // play/pause, seek, volume - built in
     el.preload = "metadata";
     slot.appendChild(el);
   }
+  async function renderMediaInfo(slot) {                  // v3.0.0RC1 stage 2: .avi/.mkv/.mka/.wma/.mpg/.mpeg - browsers can't play these inline, so the card shows one server-generated metadata line (lazy pymediainfo) instead of a dead player
+    var r = await fetch(slot.dataset.url + "?mediainfo=1");
+    if (!r.ok) throw new Error("mediainfo HTTP " + r.status);
+    var line = (await r.text()).trim();
+    slot.innerHTML = "";
+    var pre = document.createElement("pre");
+    pre.textContent = line || "no metadata for this file";
+    slot.appendChild(pre);
+    if (slot.closest(".tb-zoom-wrap")) tbMediaTranscode(slot);   // stage 3: the big card additionally asks for the ffmpeg webm transcode - the small card stays a pure metadata line
+  }
+  function tbMediaTranscode(slot) {                // v3.0.0RC1 stage 3: big-card-only player upgrade - /media/ returns 200 webm when a transcode exists (or one is produced on the spot), 503 while another thread is still encoding (retry once after 2s), 404/anything-else = no ffmpeg around and the metadata line + download below stay as-is
+    var base = slot.dataset.url.replace("/files/", "/media/");
+    var note = document.createElement("div");
+    note.className = "preview-more";
+    note.textContent = "checking for a playable transcode…";
+    slot.appendChild(note);
+    var tries = 0;
+    (function probe() {
+      fetch(base, { method: "GET", headers: { Range: "bytes=0-0" } }).then(function(r) {   // 1-byte Range: cheap existence check even mid-download
+        if (r.ok) {
+          var v = document.createElement("video");
+          v.src = base; v.controls = true; v.playsinline = true; v.preload = "metadata";
+          v.style.cssText = "display:block;width:100%;margin-top:6px";
+          v.onerror = function() { v.remove(); note.textContent = "not playable in this browser - download below"; };
+          slot.appendChild(v); note.remove();
+        } else if (r.status === 503 && ++tries <= 1) {
+          setTimeout(probe, 2000);
+        } else {
+          note.remove();
+        }
+      }).catch(function() { note.remove(); });
+    })();
+  }
+  window.__tbMediaTranscode = tbMediaTranscode;   // bridge to the zoom scope's fillFullContent - same pattern as __tbZoomRender, the clone's <pre> line survives cloneNode so only the probe is re-armed there
   function renderGdiPreview(slot, t) {              // v2.4.x: .wmf / .ico / .exe -> server-side GDI+ raster (cached)
     var im = document.createElement("img");
     im.style.cssText = (t === "wmf")                                   // big metafiles fill the card
@@ -4393,6 +4502,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "code") await renderCode(slot);   // v2.7RC6: Prism-highlighted source family
       else if (t === "html") renderIframe(slot);
       else if (t === "media") renderMedia(slot);
+      else if (t === "mediainfo") await renderMediaInfo(slot);   // v3.0.0RC1 stage 2: browser-unplayable containers - metadata line, big card offers ffmpeg
       else if (t === "dxf") await renderDxf(slot);           // v2.8rc1: vendored dxf-viewer canvas drawing
       else if (t === "archive") await renderArchive(slot);   // v2.5: server-generated listing
     } catch (e) {                                         // one broken file must not kill the page
@@ -5299,6 +5409,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "Cache-Control": "public, max-age=31536000"})
         elif path.startswith(("/wmf/", "/ico/", "/exe/")):  # v2.4.x: GDI+ raster previews (.wmf/.ico/.exe)
             self._gdi_preview(path)
+        elif path.startswith("/media/"):  # v3.0.0RC1 stage 3: ffmpeg webm transcode for the stage-2 containers, big card only
+            self._ffmpeg_preview(path)
         elif path.startswith(("/psd/", "/tif/", "/tiff/", "/tga/", "/pcx/", "/raw/", "/fits/")):   # v2.8rc1 + rc2: Pillow-rasterised bitmaps, camera RAW via lazy rawpy, and uncompressed FITS through the pure-stdlib reader
             self._pil_preview(path)
         elif path.startswith("/logo/"):  # v1.16.1: static assets for header.html from <app-folder>/logo/
@@ -5348,6 +5460,17 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     listing_text = f"listing failed ({e}) - download below"
                 self._send(200, listing_text.encode("utf-8"),
+                           {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"})
+                return
+            # v3.0.0RC1 stage 2: ?mediainfo=1 on the browser-unplayable containers (.avi/.mkv/.mka/.wma/.mpg/.mpeg) -
+            # the card slot loads one server-generated metadata line (duration/codec/resolution via lazy pymediainfo),
+            # never raw bytes; big card offers the ffmpeg transcode on top of it in stage 3.
+            if PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "mediainfo" and qs.get("mediainfo") == ["1"]:
+                try:  # fail-soft: a metadata problem degrades to a note, never a 404 the browser can't display
+                    meta_line = _media_meta(real, name)
+                except Exception as e:
+                    meta_line = f"metadata failed ({e}) - download below"
+                self._send(200, meta_line.encode("utf-8"),
                            {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"})
                 return
             # v2.6rc2: ?preview=1 on .html/.htm - the preview iframe loads this WRAPPED copy, not the raw file.
@@ -5497,6 +5620,78 @@ class Handler(BaseHTTPRequestHandler):
         with open(cached, "rb") as f:
             body = f.read()
         self._send(200, body, {"Content-Type": "image/png", "Cache-Control": "public, max-age=86400"})
+
+    def _ffmpeg_preview(self, path: str) -> None:
+        """v3.0.0RC1 stage 3: serve /media/ as a browser-playable transcode (webm) of the
+        containers stage 2 could only describe (.avi/.mkv/.mka/.wma/.mpg/.mpeg).
+
+        BIG CARD ONLY by contract - the small card never requests this route. Detection order:
+        ffmpeg on PATH, then the static-ffmpeg wheel (lazy import; zero-dependency contract holds -
+        no binary and no wheel = one honest 404 and the card stays metadata + download). The
+        transcode is cached under _cache/media/<name>.webm with the same mtime-stale rule as the
+        GDI+ previews; a re-request while no output exists is answered 503 so the client can retry
+        instead of stacking duplicate ffmpeg processes on one file."""
+        name = unquote(path[len("/media/"):])
+        real = os.path.realpath(os.path.join(DATA_FOLDER, name))
+        root = os.path.realpath(DATA_FOLDER)
+        try:
+            contained = os.path.commonpath([real, root]) == root
+        except ValueError:
+            contained = False
+        if not contained or not real.lower().endswith(MEDIAINFO_EXTS):
+            log.warning("media transcode 404 for %r - not in data/ or not a stage-2 container", name)
+            self._send(404, b"Not found")
+            return
+        if not os.path.isfile(real):
+            log.warning("media transcode 404 for %r - file missing in data/", name)
+            self._send(404, b"Not found")
+            return
+        cache_dir = os.path.join(BASE_DIR, "_cache", "media")
+        cached = os.path.realpath(os.path.join(cache_dir, os.path.basename(name) + ".webm"))
+        if not (os.path.isfile(cached) and os.path.getmtime(cached) >= os.path.getmtime(real)):
+            ff = shutil.which("ffmpeg")
+            if not ff:
+                try:  # lazy import - the wheel ships a full static binary; absent on a slim install
+                    from static_ffmpeg import run as _sf_run
+                    ff = _sf_run.get_or_fetch_platform_executables_else_raise()[0]
+                except Exception as e:
+                    log.warning("media transcode of %s: no ffmpeg on PATH and static-ffmpeg unavailable (%s) - card stays metadata + download",
+                                name, type(e).__name__)
+            if ff:
+                try:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    tmp = cached + ".part.webm"
+                    with open(os.devnull, "wb") as devnull:
+                        rc = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
+                                             "-i", real, "-c:v", "libvpx-vp9", "-crf", "33", "-b:v", "0",
+                                             "-row-mt", "1", "-deadline", "realtime", "-cpu-used", "8",
+                                             "-an", "-f", "webm", tmp],
+                                            stdout=devnull, stderr=devnull, timeout=600).returncode
+                    if rc == 0 and os.path.getsize(tmp) > 0:
+                        os.replace(tmp, cached)
+                        log.info("media transcode ready: %s -> _cache/media/%s.webm", name, os.path.basename(name))
+                    else:
+                        log.warning("media transcode of %s failed (ffmpeg rc=%s) - card stays metadata + download", name, rc)
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+                except subprocess.TimeoutExpired:
+                    log.warning("media transcode of %s timed out (600s) - card stays metadata + download", name)
+                    try:
+                        os.remove(cached + ".part.webm")
+                    except OSError:
+                        pass
+                except Exception as e:
+                    log.warning("media transcode of %s failed: %s: %s", name, type(e).__name__, str(e).strip()[:300])
+            # a 503 (not 404) while another thread transcodes tells the client to retry, not to give up
+            if not os.path.isfile(cached):
+                self._send(503, b"transcode in progress or unavailable - download below")
+                return
+        with open(cached, "rb") as f:
+            self._send_stream(200, f, os.path.getsize(cached),
+                              {"Content-Type": "video/webm", "Accept-Ranges": "bytes",
+                               "Cache-Control": "public, max-age=86400"})
 
     @staticmethod
     def _largest_ico_image_bytes(ico_path) -> bytes | None:

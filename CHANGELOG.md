@@ -2,6 +2,15 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0RC1] - 2026-12-26
+
+First RC of the 3.0.0 big release: video/audio preview, in three user-approved stages. Zero-dependency contract holds — every new import is lazy, and `file_preview: 0` imports nothing.
+
+### Added
+- **Native video/audio previews (stage 1)** — mp4, webm, m4v, mov render as `<video controls playsinline>`; mp3, wav, ogg, oga, opus, flac, m4a, aac render as `<audio controls>`. A codec the browser can't decode (hevc mov, exotic aac) degrades to one honest "not playable in this browser - download below" line instead of a dead player; the download link always stays on media cards.
+- **pymediainfo metadata line (stage 2)** — containers browsers can't play inline (avi, mkv, mka, wma, mpg, mpeg) show one server-generated line `HH:MM:SS | format | video codec+resolution | audio codec` on the card, via lazy `pymediainfo` (8.0.0, bundles MediaInfoLibrary) behind a `?mediainfo=1` gate; result cached by (path, mtime), never raises, ImportError = one console warning.
+- **ffmpeg big-card transcode (stage 3)** — double-clicking a stage-2 card probes `/media/<name>` (1-byte Range): 200 → the full webm is appended and plays (VP9 crf 33, realtime, video-only, cached in `_cache/media/` with mtime-stale rule); 503 → transcode in flight, retried once after 2s; 404 → no ffmpeg around, metadata line + download stay. ffmpeg is found on PATH first, then falls back to a lazy `static_ffmpeg` wheel fetch. Transcodes are big-card-only — the small card never requests `/media/`.
+
 ## [2.8.1] - 2026-12-26
 
 ### Fixed
