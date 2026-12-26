@@ -257,7 +257,7 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "3.0.0RC1"  # v3.0.0RC1: video/audio previews - native players + pymediainfo metadata + ffmpeg big-card transcode
+VERSION = "3.0.0RC2"  # v3.0.0RC2: threaded transcode (.part.webm lock + 503 poll), opus audio -ac 2, big-card time carry-over, Range 206, probe retry, auth-park self-heal
 #                  v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login
 #                  button upgrades them to a full session with pass_full_access;
@@ -963,6 +963,7 @@ def _libarchive_entries(real: str):
 
 _media_meta_cache = {}   # v3.0.0RC1: (realpath, mtime) -> one-line metadata string; the mtime in the key makes it self-invalidating, no TTL needed
 MEDIAINFO_EXTS = (".avi", ".mkv", ".mka", ".wma", ".mpg", ".mpeg")   # v3.0.0RC1: the stage-2 containers - the /media/ transcode route's guard shares this one tuple
+_MEDIA_ENC_LOCK = threading.Lock()   # v3.0.0RC2: guards the .part.webm lock-file claim so two probes never stack duplicate ffmpeg processes on one file
 
 
 def _media_meta(real: str, name: str) -> str:
@@ -3343,7 +3344,19 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) { lastSig = ""; poll(); }  // throttled background tab caught up on focus
+    // v3.0.0RC2: caught up on focus AND self-heal the auth park - a one-off 401 (cookie cleared
+    // elsewhere, password changed mid-session) used to freeze the board until a manual reload;
+    // one probe on refocus either re-arms the poller (200) or re-parks it (401) at no real cost
+    if (!document.hidden) {
+      lastSig = "";
+      if (window.TB_AUTH_MODE) {
+        window.TB_AUTH_MODE = false;
+        fetch(postsUrl(), { cache: "no-store" }).then(res => {
+          if (res.status === 401) window.TB_AUTH_MODE = true;  // still locked - re-park quietly
+        }).catch(() => {});
+      }
+      poll();
+    }
   });
   poll();
   setInterval(poll, 3000);
@@ -3793,8 +3806,25 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
         }
         continue;
       }
-      if (t === "mediainfo") {   // v3.0.0RC1 stage 3: the cloned <pre> metadata line survives cloneNode - only the big-card transcode probe needs re-arming (the small card never ran it)
-        if (window.__tbMediaTranscode) window.__tbMediaTranscode(slot);
+      if (t === "mediainfo" || t === "media") {   // v3.0.0RC2: both video families share one carry-over - pause the small card, re-apply its timestamp on the big clone (the #t=0.001 fragment wins at load); only a not-yet-upgraded mediainfo clone re-arms the probe (stale "checking…" note removed first)
+        const srcV = srcEl && srcEl.querySelector(".preview-slot video");
+        const wasT = srcV ? srcV.currentTime : 0, wasPlay = srcV ? !srcV.paused : false;
+        if (srcV) srcV.pause();   // the small card must not keep playing behind the big one
+        if (slot.querySelector("video")) {
+          if (srcV && wasT > 1) {   // continue from the small card's position - re-apply once the big video has metadata
+            const bv = slot.querySelector("video");
+            bv.addEventListener("loadedmetadata", function h() {
+              bv.removeEventListener("loadedmetadata", h);
+              bv.currentTime = wasT;
+              if (wasPlay) bv.play().catch(function() {});
+            });
+          }
+          continue;
+        }
+        if (t === "mediainfo") {   // native media is always cloned WITH its <video>; only mediainfo clones can lack one
+          var n0 = slot.querySelector(".preview-more"); if (n0) n0.remove();
+          if (window.__tbMediaTranscode) window.__tbMediaTranscode(slot);
+        }
         continue;
       }
       if (!(t === "text" || t === "archive" || t === "code" || t === "markdown")) continue;   // v2.7RC6 fix: code + markdown both hold raw source in <pre> and re-fetch the FULL file through the same Range path as plain text (md was never fetched here before - its big card stayed trimmed to ~20 lines, breaking the v2.6rc2 full-content contract)
@@ -4381,7 +4411,10 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       slot.__tbMediaDead = true;
       slot.textContent = "(not playable in this browser - download below)";
     };
-    el.src = slot.dataset.url;
+    /* v3.0.0RC1: the #t=0.001 media fragment makes the browser decode + PAINT the first frame right away -
+       preload=metadata alone leaves a black box until play is pressed, so the small card now shows a real
+       poster frame + controls with no extra request (harmless on the big card too, which reuses this src) */
+    el.src = slot.dataset.url + (slot.dataset.url.includes("#") ? "" : "#t=0.001");
     el.controls = true;                                   // play/pause, seek, volume - built in
     el.preload = "metadata";
     slot.appendChild(el);
@@ -4394,29 +4427,34 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     var pre = document.createElement("pre");
     pre.textContent = line || "no metadata for this file";
     slot.appendChild(pre);
-    if (slot.closest(".tb-zoom-wrap")) tbMediaTranscode(slot);   // stage 3: the big card additionally asks for the ffmpeg webm transcode - the small card stays a pure metadata line
+    tbMediaTranscode(slot);   // v3.0.0RC2: EVERY card probes now - the small card upgrades from metadata line to a real player (first frame + controls) as soon as the webm exists; the probe is a 1-byte Range so a cached transcode costs nothing and no-ffmpeg falls back to the line silently
   }
-  function tbMediaTranscode(slot) {                // v3.0.0RC1 stage 3: big-card-only player upgrade - /media/ returns 200 webm when a transcode exists (or one is produced on the spot), 503 while another thread is still encoding (retry once after 2s), 404/anything-else = no ffmpeg around and the metadata line + download below stay as-is
+  function tbMediaTranscode(slot) {                // v3.0.0RC1 stage 3: player upgrade - /media/ returns 200 webm when a transcode exists (or one is produced on the spot), 503 while an encode runs, 404 = no ffmpeg and the metadata line + download below stay as-is. v3.0.0RC2: the encode moved to a server-side thread, so 503 becomes a patient poll (every 5s, up to ~24min) instead of one retry - a 90-minute movie just takes a while, the note says so
     var base = slot.dataset.url.replace("/files/", "/media/");
     var note = document.createElement("div");
     note.className = "preview-more";
     note.textContent = "checking for a playable transcode…";
     slot.appendChild(note);
-    var tries = 0;
+    var tries = 0, warned = false, netTries = 0;
     (function probe() {
       fetch(base, { method: "GET", headers: { Range: "bytes=0-0" } }).then(function(r) {   // 1-byte Range: cheap existence check even mid-download
         if (r.ok) {
           var v = document.createElement("video");
-          v.src = base; v.controls = true; v.playsinline = true; v.preload = "metadata";
+          v.src = base + "#t=0.001"; v.controls = true; v.playsinline = true; v.preload = "metadata";   // v3.0.0RC2: same first-frame fragment as the native players - poster frame paints without pressing play
           v.style.cssText = "display:block;width:100%;margin-top:6px";
           v.onerror = function() { v.remove(); note.textContent = "not playable in this browser - download below"; };
           slot.appendChild(v); note.remove();
-        } else if (r.status === 503 && ++tries <= 1) {
-          setTimeout(probe, 2000);
+        } else if (r.status === 503 && ++tries <= 288) {
+          if (tries === 2) { warned = true; note.textContent = "transcoding in progress - the player appears when ready…"; }
+          setTimeout(probe, 5000);
         } else {
-          note.remove();
+          if (warned) note.textContent = "transcode not ready - download below"; else note.remove();
         }
-      }).catch(function() { note.remove(); });
+      }).catch(function() {   // v3.0.0RC2: a transient network blip must not kill the note permanently (it used to remove() on the first catch) - retry a few times, then degrade like the 404 path
+        if (++netTries <= 3) setTimeout(probe, 5000);
+        else if (warned) note.textContent = "transcode not ready - download below";
+        else note.remove();
+      });
     })();
   }
   window.__tbMediaTranscode = tbMediaTranscode;   // bridge to the zoom scope's fillFullContent - same pattern as __tbZoomRender, the clone's <pre> line survives cloneNode so only the probe is re-armed there
@@ -5625,12 +5663,13 @@ class Handler(BaseHTTPRequestHandler):
         """v3.0.0RC1 stage 3: serve /media/ as a browser-playable transcode (webm) of the
         containers stage 2 could only describe (.avi/.mkv/.mka/.wma/.mpg/.mpeg).
 
-        BIG CARD ONLY by contract - the small card never requests this route. Detection order:
+        v3.0.0RC2: EVERY card probes this route (the small card upgrades too). Detection order:
         ffmpeg on PATH, then the static-ffmpeg wheel (lazy import; zero-dependency contract holds -
         no binary and no wheel = one honest 404 and the card stays metadata + download). The
         transcode is cached under _cache/media/<name>.webm with the same mtime-stale rule as the
-        GDI+ previews; a re-request while no output exists is answered 503 so the client can retry
-        instead of stacking duplicate ffmpeg processes on one file."""
+        GDI+ previews. The encode runs on a daemon thread - the .part.webm is the lock - so a
+        90-minute movie no longer blocks a request thread for minutes; re-requests while it
+        encodes get 503 and the client polls patiently instead of giving up."""
         name = unquote(path[len("/media/"):])
         real = os.path.realpath(os.path.join(DATA_FOLDER, name))
         root = os.path.realpath(DATA_FOLDER)
@@ -5658,40 +5697,74 @@ class Handler(BaseHTTPRequestHandler):
                     log.warning("media transcode of %s: no ffmpeg on PATH and static-ffmpeg unavailable (%s) - card stays metadata + download",
                                 name, type(e).__name__)
             if ff:
-                try:
-                    os.makedirs(cache_dir, exist_ok=True)
-                    tmp = cached + ".part.webm"
-                    with open(os.devnull, "wb") as devnull:
-                        rc = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
-                                             "-i", real, "-c:v", "libvpx-vp9", "-crf", "33", "-b:v", "0",
-                                             "-row-mt", "1", "-deadline", "realtime", "-cpu-used", "8",
-                                             "-an", "-f", "webm", tmp],
-                                            stdout=devnull, stderr=devnull, timeout=600).returncode
-                    if rc == 0 and os.path.getsize(tmp) > 0:
-                        os.replace(tmp, cached)
-                        log.info("media transcode ready: %s -> _cache/media/%s.webm", name, os.path.basename(name))
-                    else:
-                        log.warning("media transcode of %s failed (ffmpeg rc=%s) - card stays metadata + download", name, rc)
-                        try:
-                            os.remove(tmp)
-                        except OSError:
-                            pass
-                except subprocess.TimeoutExpired:
-                    log.warning("media transcode of %s timed out (600s) - card stays metadata + download", name)
-                    try:
-                        os.remove(cached + ".part.webm")
-                    except OSError:
-                        pass
-                except Exception as e:
-                    log.warning("media transcode of %s failed: %s: %s", name, type(e).__name__, str(e).strip()[:300])
-            # a 503 (not 404) while another thread transcodes tells the client to retry, not to give up
+                os.makedirs(cache_dir, exist_ok=True)
+                tmp = cached + ".part.webm"
+                with _MEDIA_ENC_LOCK:
+                    already = os.path.isfile(tmp)
+                    if not already:
+                        open(tmp, "wb").close()   # the lock file: whoever creates it owns the encode
+                if not already:
+                    threading.Thread(target=self._media_encode, args=(ff, real, tmp, cached, name),
+                                     daemon=True).start()
+            # 503 (not 404) while an encode runs or no ffmpeg exists - the client polls patiently
             if not os.path.isfile(cached):
                 self._send(503, b"transcode in progress or unavailable - download below")
                 return
         with open(cached, "rb") as f:
-            self._send_stream(200, f, os.path.getsize(cached),
-                              {"Content-Type": "video/webm", "Accept-Ranges": "bytes",
-                               "Cache-Control": "public, max-age=86400"})
+            size = os.path.getsize(cached)
+            # v3.0.0RC2: honor Range. The probe is a 1-byte request - without this it dragged the
+            # whole 651MB body and aborted ("dropped stream" flood per probe), and the <video>
+            # element needs the TAIL of a non-faststart webm (Cues) for duration/seek: a 200-from-0
+            # answer made the browser retry, abort and stall the player. Same 206 shape as /files/.
+            rmatch = re.match(r"bytes=(\d+)-(\d*)$", self.headers.get("Range", "") or "")
+            if rmatch:
+                start = max(int(rmatch.group(1)), 0)
+                if start >= size:
+                    self._send(416, b"", {"Content-Range": f"bytes */{size}"})
+                    return
+                end_inclusive = min(int(rmatch.group(2)) if rmatch.group(2) else size - 1, size - 1)
+                f.seek(start)
+                self._send_stream(206, f, end_inclusive - start + 1,
+                                  {"Content-Type": "video/webm",
+                                   "Content-Range": f"bytes {start}-{end_inclusive}/{size}",
+                                   "Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400"})
+            else:
+                self._send_stream(200, f, size,
+                                  {"Content-Type": "video/webm", "Accept-Ranges": "bytes",
+                                   "Cache-Control": "public, max-age=86400"})
+
+    def _media_encode(self, ff: str, real: str, tmp: str, cached: str, name: str) -> None:
+        """v3.0.0RC2: the actual encode, off the request thread - vp9 crf33 webm with opus audio
+        (the old -an video-only encode left the <video> element silent - webm+opus plays everywhere; -ac 2 downmixes 5.1 AC-3 sources, which libopus rejects with EINVAL/-22). The
+        .part.webm lock is dropped on every exit path; os.replace makes the result atomic."""
+        try:
+            with open(os.devnull, "wb") as devnull:
+                rc = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
+                                     "-i", real, "-c:v", "libvpx-vp9", "-crf", "33", "-b:v", "0",
+                                     "-row-mt", "1", "-deadline", "realtime", "-cpu-used", "8",
+                                     "-c:a", "libopus", "-b:a", "128k", "-ac", "2", "-f", "webm", tmp],
+                                    stdout=devnull, stderr=devnull, timeout=3600).returncode
+            if rc == 0 and os.path.getsize(tmp) > 0:
+                os.replace(tmp, cached)
+                log.info("media transcode ready: %s -> _cache/media/%s.webm", name, os.path.basename(name))
+            else:
+                log.warning("media transcode of %s failed (ffmpeg rc=%s) - card stays metadata + download", name, rc)
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        except subprocess.TimeoutExpired:
+            log.warning("media transcode of %s timed out (3600s) - card stays metadata + download", name)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        except Exception as e:
+            log.warning("media transcode of %s failed: %s: %s", name, type(e).__name__, str(e).strip()[:300])
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     @staticmethod
     def _largest_ico_image_bytes(ico_path) -> bytes | None:

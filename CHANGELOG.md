@@ -2,6 +2,21 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0RC2] - 2026-12-26
+
+Media-pipeline hardening RC on top of RC1 — no new formats, everything about making the transcode path robust and the playback feel continuous.
+
+### Changed
+- **Threaded transcode** — ffmpeg runs on a daemon thread writing `<name>.webm.part`; readers see a locked `.part` and get 503, the client polls (288 × 5s) instead of blocking a worker; finished files are renamed into `_cache/media/` atomically.
+- **Audio in transcodes** — `-c:a libopus -b:a 128k -ac 2`, so AC-3/DTS sources come through the big card with sound (stereo downmix).
+- **Big-card carry-over unified** — both native-player and transcode cards resume the big card from the small card's playback timestamp (`#t=…` fragment); small card pauses when the big card opens.
+
+### Fixed
+- **HTTP Range 206** in `_ffmpeg_preview` — seeking inside a cached webm no longer restarts or stalls.
+- **Probe retry** — the 1-byte Range probe retries `.catch` 3× before declaring the file unplayable, killing spurious "not playable" on slow disks.
+- **Auth-park self-heal** — a 401-parked transcode re-arms via a GET (not HEAD) once the session cookie is back, so no card stays stuck on "checking for a playable transcode…".
+- **First frame** — `#t=0.001` fragment forces browsers to paint frame 1 instead of a blank poster.
+
 ## [3.0.0RC1] - 2026-12-26
 
 First RC of the 3.0.0 big release: video/audio preview, in three user-approved stages. Zero-dependency contract holds — every new import is lazy, and `file_preview: 0` imports nothing.
