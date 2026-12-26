@@ -46,7 +46,19 @@ Notes:
 - **Enter posts the message, Shift+Enter inserts a new line** - handy for multi-line tilts without leaving the box.
 - An escape with nothing after it (e.g. a trailing `\b`), an unmatched backtick, and an unclosed `~~` (no closing pair) are all shown literally, not treated as markup — unless the escape is directly followed by a paired `~~span~~`, in which case it applies to the whole span (`\b~~text~~` → bold *and* struck through).
 - **Strikethrough** - `~~text~~` strikes everything between the paired tildes; per-word escapes (`\b`, `\u`, `\i`) still work *inside* the span (each formats its own word), and stacked prefixes written before the opening `~~` wrap the whole span (`\b~~text~~` → bold *and* struck through). An unmatched `~~` keeps both tildes as-is.
-- **Links** - a URL written as its own word is auto-linked and opens in a new tab. The link runs from the protocol marker to just before the next space, backslash or end-of-line (whichever comes first) — no trimming, so `see https://example.com.` still includes that trailing period, while an escape glued right after it (`http://my_domain\n…`) is honoured as a line break instead of being swallowed into the link. Inside `` `code` `` spans URLs stay literal, and an escape glued directly in front of a URL (`\bhttp://…`) bolds it as plain text — keep a space before the URL.
+- **Links** - a URL written as its own word is auto-linked and opens in a new tab. The link runs from the protocol marker to just before the next space, backslash or end-of-line (whichever comes first) — no trimming, so `see https://example.com.` still includes that trailing period, while an escape glued right after it (`\bhttp://…`) bolds it as plain text — keep a space before the URL.
+
+## Previews
+
+Tiltboard provides lightweight previews for many file formats:
+
+- **Text & Code**: `.txt`, `.py`, `.js`, `.c`, `.cpp`, `.cs`, `.vb`, `.bas`, `.vbs`, `.java`, `.json`, `.ps`, `.sql`, `.xml`, `.yaml`, `.properties`, `.http`, `.config`, `.b2mml`, `.wsdl`, `.resx`, `.md`.
+- **Archives**: `.zip`, `.7z`, `.rar`, `.cab`, `.gz`, `.tgz`, `.tar`.
+- **Documents**: `.pdf`, `.rtf`, `.docx`, `.odt`, `.ods`, `.odp`, `.odg`.
+- **Images**: `.bmp`, `.jpeg`, `.jpg`, `.png`, `.gif`, `.tif`, `.tiff`, `.pcx`, `.raw`, `.tga`, `.nrw`.
+- **Astronomy**: `.fit` / `.fits` (Base support; use the 2.9.0 fork for advanced tuning).
+
+*Note: For some formats, a lightweight renderer is used to keep the app small and fast. If a specific library is missing, a download link will be provided.* The link runs from the protocol marker to just before the next space, backslash or end-of-line (whichever comes first) — no trimming, so `see https://example.com.` still includes that trailing period, while an escape glued right after it (`http://my_domain\n…`) is honoured as a line break instead of being swallowed into the link. Inside `` `code` `` spans URLs stay literal, and an escape glued directly in front of a URL (`\bhttp://…`) bolds it as plain text — keep a space before the URL.
 - All other characters render exactly as typed; anything HTML-like (`<script>`, quotes, …) is escaped automatically — the escapes above are the only way to influence rendering.
 
 ## Attachments

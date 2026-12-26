@@ -2,6 +2,11 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-26
+
+### Added
+- **FITS previews (`.fit` / `.fits`)** — Base support with a one-pass hot-pixel detector (replaces single-channel spikes with 8-neighbor average) and a standard asinh-stretch pipeline. All FITS configuration knobs (color boost, green boost, etc.) have been removed to maintain zero-dependency simplicity; advanced tuning is available in the 2.9.0 fork via `FITS_CONFIG.md`.
+
 ## [2.9.0] - 2026-12-22
 
 Closes the 2.8.0 RC1–RC6 line (vector/bitmap previews + astronomy FITS) and the 2.7.0 tuning tail (spreadsheet borders/fills, code-highlighting extensions, archive tree line-spacing); one combined entry because 2.8.0 was never sealed on its own.
