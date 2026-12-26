@@ -77,28 +77,28 @@ While the paperclip path is uploading, progress renders *inside* the text box: a
 
 Every attachment type has a preview strategy; anything unlisted falls back to the plain 📄 download icon (the file still downloads fine):
 
-| Attached as       | Card shows                                                        |
-|-------------------|-------------------------------------------------------------------|
-| Image (png/jpg/…) | full picture, scaled to fit the card                              |
-| PDF               | page 1 rendered by pdf.js                                         |
-| Word `.docx`      | document body via mammoth                                         |
-| Excel `.xlsx`/`.xlsm` | sheets with the file's own borders/fonts/fills; sheet picker on the big card |
-| PowerPoint `.pptx`  | slides as positioned miniatures, true font sizes (python-pptx lazy import)    |
-| ODF `.odt/.ods/.odp`| formatted body text via stdlib zip+XML only - zero wheels                     |
-| Markdown `.md`      | rendered text (marked)                                             |
-| Source code         | Prism-highlighted snippet (.c/.py/.js/… + XML dialects), vendored libs/prism-tb.min.js |
-| Plain text          | small-font snippet of the start, truncated at card edge            |
-| HTML              | sandboxed inline preview of the document                          |
-| RTF               | canvas rendering via rtfjs                                        |
-| WMF               | server-side rasterized to PNG (PowerShell GDI+), then shown       |
-| `.ico` / `.exe`   | first embedded icon, centered at native size                      |
-| `.zip` / `.tar`    | file tree as `├─`/`└─` rows (max 20), stdlib zipfile/tarfile     |
-| `.7z` / `.rar`     | entry listing via lazy py7zr/rarfile import, DLL fallback        |
-| `.cab` / `.iso`    | entry tree via pinned `_libs/` libarchive DLL (ctypes)           |
-| Installer `.msi`   | component/file rows from stdlib `_msi`, zero new wheels          |
-| FITS `.fit/.fits`  | Bayer-demosaiced astro render (stdlib + numpy), tuned via `fits_config.json` — see [FITS_CONFIG.md](FITS_CONFIG.md) |
-| Camera RAW         | `.nef` / `.cr2` / `.nrw` / … via lazy rawpy import, same hidden-import contract |
-| PSD/TIF/TGA/PCX    | Pillow-routed into the PNG cache; `.ai`/`.eps` with a `%PDF-` head go to pdf.js; `.dxf` via vendored dxf-viewer |
+| Attached as           | Card shows                                                                                                          |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Image (png/jpg/…)     | full picture, scaled to fit the card                                                                                |
+| PDF                   | page 1 rendered by pdf.js                                                                                           |
+| Word `.docx`          | document body via mammoth                                                                                           |
+| Excel `.xlsx`/`.xlsm` | sheets with the file's own borders/fonts/fills; sheet picker on the big card                                        |
+| PowerPoint `.pptx`    | slides as positioned miniatures, true font sizes (python-pptx lazy import)                                          |
+| ODF `.odt/.ods/.odp`  | formatted body text via stdlib zip+XML only - zero wheels                                                           |
+| Markdown `.md`        | rendered text (marked)                                                                                              |
+| Source code           | Prism-highlighted snippet (.c/.py/.js/… + XML dialects), vendored libs/prism-tb.min.js                              |
+| Plain text            | small-font snippet of the start, truncated at card edge                                                             |
+| HTML                  | sandboxed inline preview of the document                                                                            |
+| RTF                   | canvas rendering via rtfjs                                                                                          |
+| WMF                   | server-side rasterized to PNG (PowerShell GDI+), then shown                                                         |
+| `.ico` / `.exe`       | first embedded icon, centered at native size                                                                        |
+| `.zip` / `.tar`       | file tree as `├─`/`└─` rows (max 20), stdlib zipfile/tarfile                                                        |
+| `.7z` / `.rar`        | entry listing via lazy py7zr/rarfile import, DLL fallback                                                           |
+| `.cab` / `.iso`       | entry tree via pinned `_libs/` libarchive DLL (ctypes)                                                              |
+| Installer `.msi`      | component/file rows from stdlib `_msi`, zero new wheels                                                             |
+| FITS `.fit/.fits`     | Bayer-demosaiced astro render (stdlib + numpy), tuned via `fits_config.json` — see [FITS_CONFIG.md](FITS_CONFIG.md) |
+| Camera RAW            | `.nef` / `.cr2` / `.nrw` / … via lazy rawpy import, same hidden-import contract                                     |
+| PSD/TIF/TGA/PCX       | Pillow-routed into the PNG cache; `.ai`/`.eps` with a `%PDF-` head go to pdf.js; `.dxf` via vendored dxf-viewer     |
 
 Preview parsers are tiny local libraries served from the `libs/` folder next to app.py (pdf.js, mammoth, marked, rtfjs, SheetJS and prism-tb.min.js) — no external requests ever leave your network.
 
@@ -184,7 +184,7 @@ Both run modes also write an application log to **tiltboard.log** next to the ap
 `config.json` next to `app.py` (restart required after changes):
 
 | Key                | Meaning                                                                                                                    | Fallback when missing or invalid |
-|--------------------|----------------------------------------------------------------------------------------------------------------------------|----------------------------------|
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
 | `host`             | bind address; `0.0.0.0` = reachable across the network                                                                     | `0.0.0.0`                        |
 | `port`             | HTTP port                                                                                                                  | `8000`                           |
 | `data_folder`      | uploads + `chat.txt`; empty = auto-created `./data`, relative → from app dir, absolute → as-is                             | `<app>/data`                     |

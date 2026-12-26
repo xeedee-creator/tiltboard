@@ -1,3 +1,87 @@
+def _dbg_detector(np, vals, nax1, nax2, w2, h2, xoff, yoff, map_a, map_b, seam_blk, lo0, med0, hi0, flat, npix, idx_s):
+                A = flat.reshape(h2, w2, 3)
+                hi_ = np.maximum(np.maximum(A[..., 0], A[..., 1]), A[..., 2])
+                lo2_ = (A[..., 0] + A[..., 1] + A[..., 2]) - hi_ - np.minimum(np.minimum(A[..., 0], A[..., 1]), A[..., 2])
+                cand = (lo2_ < 8.0) & (hi_ > 64.0)
+                dom_ = np.argmax(A, axis=2)
+                if not cand.any():
+                    return None, None, None, None, None, cand, hi_, A, None, None
+                PA = np.pad(A, ((1, 1), (1, 1), (0, 0)), mode="edge")
+                domc = dom_.astype(np.int32)
+                IMAX = np.iinfo(np.int32).max
+                L = np.where(cand, np.arange(npix, dtype=np.int32).reshape(h2, w2), IMAX)
+                # ---- v2.8.0r5b: two-phase labeling. The old 10-iteration min-propagation only reached 10 hops, so a star core wider than that never converged: its root label stopped 10 px inside the blob and the bincounted sizes undercounted - the core split into fragments that all looked like <=8px components and got WRONGLY ACCEPTED (the r5 global-diff culprit). Phase 1 propagates only BOUNDARY pixels (those with a same-channel 8-neighbour candidate) until no change - interior pixels of a blob keep their own index and need no iteration; phase 2 resolves each boundary pixel's root by pointer-jumping over the label array itself (L[p] = L[L[p]] until stable), which converges in O(log) rounds regardless of chain length - no fixed hop budget anymore ----
+                B = np.zeros((h2, w2), dtype=bool)
+                for sy in (-1, 0, 1):
+                    for sx in (-1, 0, 1):
+                        if sy == 0 and sx == 0: continue
+                        ys0 = max(0, -sy); ye0 = h2 + min(0, -sy); xs0 = max(0, -sx); xe0 = w2 + min(0, -sx)
+                        ys1 = ys0 + sy; ye1 = ye0 + sy; xs1 = xs0 + sx; xe1 = xe0 + sx
+                        same = (domc[ys1:ye1, xs1:xe1] == domc[ys0:ye0, xs0:xe0]) & (L[ys0:ye0, xs0:xe0] < IMAX)
+                        B[ys1:ye1, xs1:xe1] |= same
+                _p1r = 0
+                for _p1r in range(1, 65):   # phase 1: boundary-only min-propagation; accepted clusters (<=8px) converge in <=7 rounds, the cap only guards pathological rings
+                    Ln = L.copy()
+                    for sy in (-1, 0, 1):
+                        for sx in (-1, 0, 1):
+                            if sy == 0 and sx == 0: continue
+                            ys0 = max(0, -sy); ye0 = h2 + min(0, -sy); xs0 = max(0, -sx); xe0 = w2 + min(0, -sx)
+                            ys1 = ys0 + sy; ye1 = ye0 + sy; xs1 = xs0 + sx; xe1 = xe0 + sx
+                            nb = L[ys0:ye0, xs0:xe0]
+                            same = (domc[ys1:ye1, xs1:xe1] == domc[ys0:ye0, xs0:xe0]) & (nb < IMAX) & B[ys1:ye1, xs1:xe1]
+                            Ln[ys1:ye1, xs1:xe1] = np.minimum(Ln[ys1:ye1, xs1:xe1], np.where(same, nb, Ln[ys1:ye1, xs1:xe1]))
+                    if (Ln == L).all(): break
+                    L = Ln
+                _p2r = 0
+                for _p2r in range(1, 33):   # phase 2: pointer-jump the label array - each round doubles the resolved chain length (L[p] <- min(L[p], L[L[p]])), 32 rounds resolve chains up to 2^32 px; a pixel whose label is already a root (L[L[p]]==L[p]) is done
+                    Lj = L.ravel()
+                    safe = np.where(Lj < IMAX, Lj, 0)   # non-candidates carry IMAX - clamp the gather index so Lj[Lj] stays in bounds
+                    L2 = np.where(Lj < IMAX, np.minimum(Lj, Lj[safe]), IMAX).reshape(h2, w2)
+                    if (L2 == L).all(): break
+                    L = L2
+                seeds = np.where(cand, L, -1)   # each pixel's seed index; a pixel equal to its own seed is a component root
+                roots = np.unique(seeds[cand])   # ascending = row-major seed order, same as the BFS visited order
+                sizes = np.bincount(np.where(cand, L, 0).ravel(), minlength=npix + 1)   # sizes[p>0] = members whose seed is p; index 0 = non-candidates, ignored
+                flat_i = np.arange(npix, dtype=np.int32).reshape(h2, w2)
+                is_root = (seeds == flat_i) & cand
+                root_y, root_x = np.nonzero(is_root)
+                root_flat = root_y * w2 + root_x
+                root_ok = (sizes[root_flat] <= 8)   # v2.8.0: old BFS stopped growing at 8 members - anything bigger is a star/gradient, not a hot-pixel cluster
+                big = sizes[root_flat] > 4
+                if big.any():   # v2.8.0r4 flatness gate only for 5-8 px groups - a 2-4 px group with a big spread is unequal hot pixels (the user's R maps), not a star gradient; diag on 0083.fits: 91833 rejects were ALL spread>=24, mostly size-2 R pairs at 1000+ ADU. r5: vectorized per-component min/max via sort+reduceat (was a full-array scan per root - 31s)
+                    hf = hi_.ravel(); sflat = seeds.ravel()
+                    sel = cand.ravel()
+                    comp = sflat[sel]; hv = hf[sel]
+                    order = np.argsort(comp, kind='stable')
+                    comp_s = comp[order]; hv_s = hv[order]
+                    bnd = np.flatnonzero(np.r_[True, comp_s[1:] != comp_s[:-1]])
+                    spread = np.zeros(npix, dtype=hi_.dtype)
+                    spread[comp_s[bnd]] = np.maximum.reduceat(hv_s, bnd) - np.minimum.reduceat(hv_s, bnd)
+                    root_ok[big] &= spread[root_flat[big]] < 24.0
+                acc = np.isin(L.ravel(), root_flat[root_ok]) & cand.ravel()   # EVERY member of an accepted component is replaced (BFS semantics) - marking only the root left ~half the cluster untouched and shifted the pool refit
+                acc = acc.reshape(h2, w2)
+                Aflat = A.reshape(npix, 3)
+                accf = acc.ravel()
+                nb_sum = np.zeros((h2, w2, 3)); nb_cnt = np.zeros((h2, w2), dtype=np.int32)
+                notacc = (~acc).astype(PA.dtype)   # r5d: sibling values must leave the SUM too, not just the count - the twin skips cid>=0 neighbours entirely and never adds the centre's own slot; leaking the spike value into the sum while subtracting it from n was the r5 global-diff culprit (pool refit shifted)
+                for sy in (-1, 0, 1):   # 3x3 window sums of the ORIGINAL planes (double-buffered by construction, no already-replaced value leaks into a neighbour's window), accepted siblings masked out of both sum and count
+                    for sx in (-1, 0, 1):
+                        if sy == 0 and sx == 0: continue
+                        ys0 = max(0, -sy); ye0 = h2 + min(0, -sy)   # source region = target shifted by -s (same convention as the label loop above)
+                        xs0 = max(0, -sx); xe0 = w2 + min(0, -sx)
+                        ys1 = ys0 + sy; ye1 = ye0 + sy               # target region
+                        xs1 = xs0 + sx; xe1 = xe0 + sx
+                        nb_sum[ys1:ye1, xs1:xe1] += PA[1+ys0:1+ye0, 1+xs0:1+xe0] * notacc[ys0:ye0, xs0:xe0, None]
+                        nb_cnt[ys1:ye1, xs1:xe1] += acc[ys0:ye0, xs0:xe0]
+                n = 8 - nb_cnt   # in-bounds non-sibling neighbours EXCLUDING the centre (twin's `if dy or dx` skips it) - the r4 corner guard (n=0 -> keep own value) falls out as "skip where n<=0"
+                idx = np.nonzero(accf & (n.ravel() > 0))[0]
+                if len(idx):   # AVG replacement: neighbours read from the ORIGINAL PA planes, accepted siblings excluded
+                    Aflat[idx] = nb_sum.reshape(npix, 3)[idx] / n.ravel()[idx, None]
+                # replacements read the ORIGINAL PA planes and only accepted positions are written - double-buffered by construction, no already-replaced value leaks into a neighbour's window
+                return acc, sizes, root_flat, root_ok, big, cand, hi_, A, L, seeds
+
+
+
 #!/usr/bin/env python3
 """Tiltboard - a tiny web app where posted text shows up as tilted shapes.
 
@@ -172,7 +256,8 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "2.8.0"  # v2.1.6: no pass_read_only + full password set -> visitors without a cookie
+VERSION = "2.8.1"  # v2.8.1: FITS detector vectorized to match pure-python twin; no config params needed for .fit/.fits
+#                  v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login
 #                  button upgrades them to a full session with pass_full_access;
 # v2.1.5: tabs with an invalidated cookie stop polling after the first 401, and their /posts poll's
@@ -292,26 +377,17 @@ def _fits_bayer_np(np, vals, nax1, nax2, w2, h2, xoff, yoff, map_a, map_b, seam_
         gboost = min(8.0, max(0.0, auto_g * 0.95))   # v2.8.0: validated auto violet/green balance x0.95
         if gboost != 1.0:
             flat[:, 1] *= gboost
-        # ---- v2.8.0 hot-pixel one-pass detector (replaces the old fits_median3 / float-median idea): a hot pixel is a saturated single-channel spike - after demosaic one channel reads bright while the other two sit at the zero floor (his FF0000 / 00FF00 / 0000FF rule in display space). Isolation is required too (all 8 neighbours dark) so deep-red star cores survive untouched. Each hit is replaced by the average of its 8 neighbours; runs BEFORE the pool refit so the mapper endpoints follow the cleaned data. Gates are ADU thresholds in this linear signal space. Numpy twin of the slow-path loop - same gates, same replacement ----
+        # ---- v2.8.0 hot-pixel one-pass detector (replaces the old fits_median3 / float-median idea): a hot pixel is a saturated single-channel spike - after demosaic one channel reads bright while the other two sit at the zero floor (his FF0000 / 00FF00 / 0000FF rule in display space). v2.8.0r2: the old isolation gate (all 8 neighbours dark) only ever fixed the OUTERmost member of a touching cluster, leaving the R/G/B "maps" half-cleaned - candidacy now has NO isolation requirement, candidates are grouped into 8-connected components and a component is accepted only when COMPACT (<=8 px) and FLAT-TOPPED (max-min of the bright channel inside it < 24 ADU): star cores have gradients and are bigger, so they survive untouched. Each accepted pixel is replaced by the average of its 8 neighbours from the ORIGINAL planes, EXCLUDING other members of the same component (3x3 block falls back to the plain 8-neighbour average). Runs BEFORE the pool refit so the mapper endpoints follow the cleaned data. Gates are ADU thresholds in this linear signal space. Numpy twin of the slow-path loop - same gates, same replacement ----
         if w2 >= 3 and h2 >= 3:
             A = flat.reshape(h2, w2, 3)   # flat is a view of the demosaic output - writes land in rgb itself, no second buffer needed
             hi_ = np.maximum(np.maximum(A[..., 0], A[..., 1]), A[..., 2])
             lo2_ = (A[..., 0] + A[..., 1] + A[..., 2]) - hi_ - np.minimum(np.minimum(A[..., 0], A[..., 1]), A[..., 2])   # second-largest of the three channels without a sort
-            PH = np.pad(hi_, 1, mode="edge")
-            nb_max = np.zeros_like(hi_)
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dy or dx:
-                        nb_max = np.maximum(nb_max, PH[1+dy:1+dy+h2, 1+dx:1+dx+w2])
-            mask = (lo2_ < 8.0) & (hi_ > 64.0) & (nb_max < 32.0)   # two channels at the zero floor AND one clear spike AND all 8 neighbours flat
-            if mask.any():
+            cand = (lo2_ < 8.0) & (hi_ > 64.0)   # two channels at the zero floor AND one clear spike - no isolation gate any more, clusters qualify as candidates too
+            dom_ = np.argmax(A, axis=2)   # v2.8.0r3: dominant channel per pixel - components only link SAME-channel candidates, so touching R/G/B maps stay separate groups instead of merging into one rejectable blob
+            if cand.any():
                 PA = np.pad(A, ((1, 1), (1, 1), (0, 0)), mode="edge")
-                ssum = np.zeros_like(A)
-                for dy in (-1, 0, 1):
-                    for dx in (-1, 0, 1):
-                        if dy or dx:
-                            ssum += PA[1+dy:1+dy+h2, 1+dx:1+dx+w2]
-                A[mask] = (ssum / 8.0)[mask]   # vectorized double-buffer: the mask was computed off the ORIGINAL planes and only replaced positions are written, so no already-replaced byte leaks into a neighbour's window
+                # ---- v2.8.0r5: numpy label propagation replaces the per-seed python BFS - same components (same-channel 8-connected candidates, row-major seed order irrelevant since the gates are order-independent), only the grouping becomes array ops ----
+                acc, sizes, root_flat, root_ok, big, cand, hi_, A, L, seeds = _dbg_detector(np, vals, nax1, nax2, w2, h2, xoff, yoff, map_a, map_b, seam_blk, lo0, med0, hi0, flat, npix, idx_s)
         # pool refit: mapper endpoints follow the post-subtract data (median black point, R/B-only top-100 white point)
         ps = np.sort(flat[idx_s].ravel())
         med0 = ps[len(ps) // 2]
@@ -401,11 +477,23 @@ def _fits_poststretch(buf8: bytearray, wpx: int, hpx: int, nch: int) -> None:
     nch is 3 for demosaiced Bayer RGB (interleaved R,G,B) and 1 for plain grayscale frames where the saturation pass has nothing to do."""
     if nch == 3:
         k = 2.0
-        for i in range(wpx*hpx):
+        try:
+            import numpy as np   # v2.8.0r5: lazy import - zero-dependency contract, numpy only when the fast path got this far anyway
+        except ImportError:
+            np = None
+        if np is not None:
+            # vectorized - same math, no per-pixel python loop. k is exactly 2.0 and (c - lum) is an integer, so round(k*(c-lum)) == 2*(c-lum) with zero rounding ambiguity; int32 keeps r*77+g*150+b*29 (max 150*255=38250) exact. frombuffer on a bytearray is writable, so arr[:] = out lands back in the caller's buffer in place
+            arr = np.frombuffer(buf8, dtype=np.uint8).reshape(-1, 3)
+            c = arr.astype(np.int32)
+            lum = (c[:, 0]*77 + c[:, 1]*150 + c[:, 2]*29) >> 8   # ...exact integer luminance, BT.601...
+            out = np.clip(lum[:, None] + 2*(c - lum[:, None]), 0, 255).astype(np.uint8)   # ...clamped to the byte range; near-gray pixels (demosaiced mono frames are exactly that) move only by their tiny channel delta so the lift stays gentle on them while truly colored content saturates hard
+            arr[:] = out
+            return
+        for i in range(wpx*hpx):   # no-numpy fallback: the original per-pixel loop
             r, g, b = buf8[i*3], buf8[i*3+1], buf8[i*3+2]
-            lum = (r*77 + g*150 + b*29) >> 8   # ...exact integer luminance with no float round-trip per pixel...
+            lum = (r*77 + g*150 + b*29) >> 8
             nr, ng, nb = lum + round(k*(r - lum)), lum + round(k*(g - lum)), lum + round(k*(b - lum))
-            buf8[i*3]   = min(255, max(0, nr))   # ...clamped to the byte range; near-gray pixels (demosaiced mono frames are exactly that) move only by their tiny channel delta so the lift stays gentle on them while truly colored content saturates hard
+            buf8[i*3]   = min(255, max(0, nr))
             buf8[i*3+1] = min(255, max(0, ng))
             buf8[i*3+2] = min(255, max(0, nb))
 
@@ -604,7 +692,7 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                                 if _fits_bayer_np(_np, vals, nax1, nax2, w2, h2, xbayroff, ybayroff, map_a, map_b, seam_blk, lo_all, black_pt, hi_ref, dst):
                                     return True
                             except Exception:
-                                log.warning("fits numpy fast path failed - falling back to pure-python loops")
+                                log.warning("fits numpy fast path failed - falling back to pure-python loops", exc_info=True)
                         rgb_f = [0.0] * (w2 * h2 * 3)   # v2.8rc3 fix: demosaic lands in physical-signal FLOAT space first instead of straight into stretched bytes - the median denoise has to run on true R/G/B channel planes BEFORE byte_of, because a raw-Bayer-space window mixes channels (the washed-color / crushed-contrast defect), and filtering AFTER stretch would also eat point sources out of 8-bit data
                         for out_idx in range(w2 * h2):
                             m = map_b if (map_b is not None and (out_idx % w2) >= seam_blk) else map_a    # every output column at/after the measured interface demosaics with the row-flipped corner offsets, everything before keeps the declared ones - his x:0..497 good / 498-onwards film measurement maps onto exactly this split
@@ -635,7 +723,7 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                             gboost = min(8.0, max(0.0, auto_g * 0.95))   # v2.8.0: hardcoded validated 0.95 green multiplier on the auto-calibrated baseline (2.9.0 fork keeps the knob)
                             if gboost != 1.0:
                                 for i in range(w2 * h2): rgb_f[i*3+1] *= gboost    # ...multiplying post-subtract signal scales nebulosity green while sky stays at its zero point; stars get their G plane lifted too so near-white points stop tipping violet - write \"fits_green_boost\": x in config.json to dial it up or down, 1.0 turns the pass off entirely
-                            _hp_hits = []   # ---- v2.8.0 hot-pixel one-pass detector (pure-python twin of the fast-path block above): a hot pixel is a saturated single-channel spike - after demosaic one channel reads bright while the other two sit at the zero floor (his FF0000 / 00FF00 / 0000FF rule). Isolation is required too (all 8 neighbours dark) so deep-red star cores survive untouched; each hit is replaced by the average of its 8 neighbours. Runs BEFORE the pool refit so the mapper endpoints follow the cleaned data. Gates are ADU thresholds in this linear signal space ----
+                            _hp_cand = {}   # ---- v2.8.0r2 hot-pixel one-pass detector (pure-python twin of the fast-path block above): candidacy is (lo2 < 8.0) AND (hi > 64.0) with NO isolation gate any more, so touching/clustered hot pixels (his R/G/B "maps") qualify too; candidates are grouped into 8-connected components, a component is accepted only when it is compact (<= 8 members - star cores are bigger) AND flat-topped (max-min hi spread < 24.0 ADU - star cores and nebula edges have a gradient); accepted members are replaced by the average of their 8 neighbours, excluding siblings of the same accepted component. In-place writes are safe: a neighbour that is read is never an accepted member (siblings are excluded) and only accepted positions are ever written, so no already-replaced value leaks into a replacement window. Runs BEFORE the pool refit so the mapper endpoints follow the cleaned data. Gates are ADU thresholds in this linear signal space ----
                             if w2 >= 3 and h2 >= 3:
                                 _hp_g2 = w2 * 3
                                 for y in range(1, h2 - 1):
@@ -646,28 +734,47 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                                         hi = r if r > g else g
                                         if b > hi: hi = b
                                         lo2 = (r + g + b) - hi - (r if r < g and r < b else (g if g < b else b))   # second-largest of the three without a sort
-                                        if lo2 >= 8.0 or hi <= 64.0: continue   # two channels must sit at the zero floor AND one must be a clear spike
-                                        nb_max = 0.0
+                                        if lo2 < 8.0 and hi > 64.0:
+                                            _dom = 0 if (r >= g and r >= b) else (1 if g >= b else 2)   # v2.8.0r3: dominant channel (argmax, first wins - mirrors np.argmax)
+                                            _hp_cand[y * w2 + x] = (hi, _dom)   # two channels at the zero floor AND one clear spike
+                            if _hp_cand:
+                                cid = {}   # flat index -> itself (accepted) or -1 (rejected); absent = not a candidate at all
+                                for seed in list(_hp_cand):
+                                    if seed in cid: continue   # already grouped by an earlier seed
+                                    ds = _hp_cand[seed][1]   # seed's dominant channel - the whole component is same-channel
+                                    comp = [seed]; cid[seed] = seed; frontier = [seed]
+                                    while frontier:
+                                        nf = []
+                                        for kk in frontier:
+                                            yy = kk // w2; xx = kk % w2
+                                            for dy in (-1, 0, 1):
+                                                for dx in (-1, 0, 1):
+                                                    if dy or dx:
+                                                        ny = yy + dy; nx = xx + dx
+                                                        if 0 <= ny < h2 and 0 <= nx < w2:
+                                                            fp = ny * w2 + nx
+                                                            if fp in _hp_cand and fp not in cid and _hp_cand[fp][1] == ds:
+                                                                cid[fp] = seed; comp.append(fp); nf.append(fp)
+                                        frontier = nf
+                                    ok = len(comp) <= 8   # too big for a hot cluster - star core or nebula edge, leave it alone
+                                    if ok and len(comp) > 4:   # v2.8.0r4: flatness gate only for 5-8 px groups (twin of the fast-path r4 change)
+                                        hv = [_hp_cand[p][0] for p in comp]
+                                        ok = (max(hv) - min(hv)) < 24.0   # flat-topped: no gradient across the group - a gradient means real signal, not a hot cluster
+                                    for p in comp: cid[p] = p if ok else -1   # rejected members stay untouched and no longer count as siblings for other members' averages
+                                    for p in (comp if ok else ()):
+                                        yy = p // w2; xx = p % w2
+                                        s0 = s1 = s2 = 0.0; n = 0
                                         for dy in (-1, 0, 1):
-                                            row = base + dy*_hp_g2
                                             for dx in (-1, 0, 1):
                                                 if dy or dx:
-                                                    j3 = row + (x+dx)*3
-                                                    v = rgb_f[j3] if rgb_f[j3] > rgb_f[j3+1] else rgb_f[j3+1]
-                                                    if rgb_f[j3+2] > v: v = rgb_f[j3+2]
-                                                    if v > nb_max: nb_max = v
-                                        if nb_max < 32.0:   # ...and all 8 neighbours flat - a star core or red giant has bright neighbours and survives untouched
-                                            _hp_hits.append((y, x))
-                                for (y, x) in _hp_hits:   # replacement pass reads the ORIGINAL values only - double-buffered by construction, no already-replaced byte leaks into a neighbour's window
-                                    s0 = s1 = s2 = 0.0
-                                    for dy in (-1, 0, 1):
-                                        row = (y+dy) * _hp_g2
-                                        for dx in (-1, 0, 1):
-                                            if dy or dx:
-                                                j3 = row + (x+dx)*3
-                                                s0 += rgb_f[j3]; s1 += rgb_f[j3+1]; s2 += rgb_f[j3+2]
-                                    i3 = (y * w2 + x) * 3
-                                    rgb_f[i3] = s0 / 8.0; rgb_f[i3+1] = s1 / 8.0; rgb_f[i3+2] = s2 / 8.0
+                                                    ny = yy + dy; nx = xx + dx
+                                                    fp = ny * w2 + nx
+                                                    if 0 <= ny < h2 and 0 <= nx < w2 and cid.get(fp, -1) >= 0: continue   # exclude sibling cluster members from the average
+                                                    j3 = (ny * w2 + nx) * 3
+                                                    s0 += rgb_f[j3]; s1 += rgb_f[j3+1]; s2 += rgb_f[j3+2]; n += 1
+                                        if n:
+                                            i3 = p * 3
+                                            rgb_f[i3] = s0 / n; rgb_f[i3+1] = s1 / n; rgb_f[i3+2] = s2 / n
                             pool = [x for i in range(0, w2*h2, step) for x in rgb_f[i*3:i*3+3]]   # v2.8rc3 refit: the mapper's endpoints must follow the post-subtract data - after zeroing each plane at its own median (and lifting green by fits_green_boost), real nebulosity sits just above zero while byte_of's black point is still fitted to pre-subtract sky level and hard-clips every residual below it (his \"nebula gone, only stars remain\" report); re-sampling here makes the stretch span exactly the surviving signal instead
                             if pool:
                                 _p_sorted = sorted(pool)   # v2.8rc3 his call - one sort feeds everything below: median black point AND aggressive-max ceiling off the same ordered list, no second scan...
@@ -6731,3 +6838,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

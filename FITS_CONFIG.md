@@ -19,22 +19,22 @@ main config stays clean for board/server tuning.
 
 ## Parameters (working baseline = v2.9.0 release-test set)
 
-| Key                  | Type        | Baseline  | Meaning                                                                                                                                        |
-|----------------------|-------------|-----------|------------------------------------------------------------------------------------------------------------------------------------------------|
-| `fits_stretch`       | string      | `"asinh"` | Tone curve: `auto` (log for bias-detected, asinh otherwise), `asinh`, `log`, `linear`                                                          |
-| `fits_asinh_alpha`   | number      | `50`      | arcsinh strength `asinh(a*u)/asinh(a)`; larger lifts faint nebulosity harder                                                                    |
-| `fits_contrast`      | number 0..1 | `0`       | Post-stretch S-curve contrast; `0` = identity/off (default off on request), `1` = strongest midtone punch                                       |
-| `fits_color_boost`   | number 0..2 | `1`       | Saturation lift `c' = luma + (1+b)*(c-luma)`; `0` = colors untouched                                                                            |
-| `fits_green_boost`   | number      | `0.95`    | Green/violet balance; `1.0` = auto-balanced, `1.5` = 50% more green, `0.5` = half green                                                         |
-| `fits_green_cap`     | number      | `0`       | Caps excess green channel; `0` = off                                                                                                            |
-| `fits_denoise`       | number      | `0`       | Stage-2 thresholded median; `0` = off, positive = deviation gate in byte levels (destructive on 12-bit data - keep 0)                           |
-| `fits_float_median`  | 0/1         | `0`       | Pre-stretch 3x3 median per channel on 16-bit planes (cosmetic correction); `1` adds fine noise on this data                                     |
-| `fits_median`        | 0/1         | `0`       | 3x3 median on stretched display bytes (order statistic, 3 channels together); `0` = off                                                         |
-| `fits_med_subtract`  | 0/1         | `1`       | Per-channel sky-median subtraction in linear signal space before stretch (kills the green cast at its source); `1` = on, `0` = off              |
-| `fits_smooth`        | number      | `0.55`    | Hat-kernel smoothing strength; `0` = off                                                                                                        |
-| `fits_grain_smooth`  | number      | `64`      | Value-gated 3x3 box mean over display bytes; `0` = off, positive = gate width in byte levels (1 = dead-flat only, 24-32 balanced, 64 aggressive) |
-| `fits_wide5`         | 0/1         | `0`       | 5x5 wide smoothing variant; only effective on the full-res fast path                                                                            |
-| `fits_black_point`   | number 0..1 | `0.55`    | Quantile over the 4096-sample pool that becomes pure black; `0.5` = median, higher kills gray sky, `1.0` = pool max. Useful range ~0.7-0.95     |
+| Key                 | Type        | Baseline  | Meaning                                                                                                                                          |
+| ------------------- | ----------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fits_stretch`      | string      | `"asinh"` | Tone curve: `auto` (log for bias-detected, asinh otherwise), `asinh`, `log`, `linear`                                                            |
+| `fits_asinh_alpha`  | number      | `50`      | arcsinh strength `asinh(a*u)/asinh(a)`; larger lifts faint nebulosity harder                                                                     |
+| `fits_contrast`     | number 0..1 | `0`       | Post-stretch S-curve contrast; `0` = identity/off (default off on request), `1` = strongest midtone punch                                        |
+| `fits_color_boost`  | number 0..2 | `1`       | Saturation lift `c' = luma + (1+b)*(c-luma)`; `0` = colors untouched                                                                             |
+| `fits_green_boost`  | number      | `0.95`    | Green/violet balance; `1.0` = auto-balanced, `1.5` = 50% more green, `0.5` = half green                                                          |
+| `fits_green_cap`    | number      | `0`       | Caps excess green channel; `0` = off                                                                                                             |
+| `fits_denoise`      | number      | `0`       | Stage-2 thresholded median; `0` = off, positive = deviation gate in byte levels (destructive on 12-bit data - keep 0)                            |
+| `fits_float_median` | 0/1         | `0`       | Pre-stretch 3x3 median per channel on 16-bit planes (cosmetic correction); `1` adds fine noise on this data                                      |
+| `fits_median`       | 0/1         | `0`       | 3x3 median on stretched display bytes (order statistic, 3 channels together); `0` = off                                                          |
+| `fits_med_subtract` | 0/1         | `1`       | Per-channel sky-median subtraction in linear signal space before stretch (kills the green cast at its source); `1` = on, `0` = off               |
+| `fits_smooth`       | number      | `0.55`    | Hat-kernel smoothing strength; `0` = off                                                                                                         |
+| `fits_grain_smooth` | number      | `64`      | Value-gated 3x3 box mean over display bytes; `0` = off, positive = gate width in byte levels (1 = dead-flat only, 24-32 balanced, 64 aggressive) |
+| `fits_wide5`        | 0/1         | `0`       | 5x5 wide smoothing variant; only effective on the full-res fast path                                                                             |
+| `fits_black_point`  | number 0..1 | `0.55`    | Quantile over the 4096-sample pool that becomes pure black; `0.5` = median, higher kills gray sky, `1.0` = pool max. Useful range ~0.7-0.95      |
 
 ## Example
 

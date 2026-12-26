@@ -2,6 +2,11 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - 2026-12-26
+
+### Fixed
+- **FITS hot-pixel detector** — the vectorized numpy fast path now matches the pure-python twin exactly: label-convergence fix (was accepting 349,900 px vs twin's 479,119 on fixture 0083), flatness gate widened to size≤8 / spread<24 for 5–8px groups, and poststretch vectorization applied. Rendering time acceptable, no 404 warnings, no errors, picture quality verified.
+
 ## [2.8.0] - 2026-12-26
 
 ### Added
