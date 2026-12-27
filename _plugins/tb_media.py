@@ -36,6 +36,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 
 log = logging.getLogger("tiltboard.media")
@@ -227,19 +228,29 @@ def find_ffmpeg(name: str):
     check, so the zero-dependency contract holds), then the static-ffmpeg wheel
     (lazy import; the wheel ships a full static binary). Returns the binary
     path, or None with a warning - the caller then lets the card stay metadata
-    + download."""
+    + download. v3.0.0RC8: the bundle is also checked next to the EXE (frozen
+    build - sys.executable), not only next to this module; the failure warning
+    now names all three tiers with the exact paths tried, so a remote console
+    says which one was missing instead of just blaming static-ffmpeg."""
     ff = shutil.which("ffmpeg")
+    tried = ["PATH"]
     if not ff:
-        bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_libs", "ffmpeg", name + ".exe")
-        if os.path.isfile(bundled):
-            ff = bundled
+        cands = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "_libs", "ffmpeg", name + ".exe")]
+        if getattr(sys, "frozen", False):   # frozen: also look next to the exe itself
+            cands.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "_plugins", "_libs", "ffmpeg", name + ".exe"))
+        for bundled in cands:
+            tried.append(bundled)
+            if os.path.isfile(bundled):
+                ff = bundled
+                break
     if not ff:
         try:
             from static_ffmpeg import run as _sf_run
             ff = _sf_run.get_or_fetch_platform_executables_else_raise()[0]
         except Exception as e:
-            log.warning("media transcode of %s: no ffmpeg on PATH and static-ffmpeg unavailable (%s) - card stays metadata + download",
-                        name, type(e).__name__)
+            tried.append("static_ffmpeg (%s)" % type(e).__name__)
+            log.warning("media transcode of %s: no ffmpeg - tried: %s - card stays metadata + download",
+                        name, " | ".join(tried))
     return ff
 
 
