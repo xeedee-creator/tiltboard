@@ -721,17 +721,22 @@ _MEDIA_ENC_LOCK = threading.Lock()   # v3.0.0RC2: guards the .part.webm lock-fil
 
 
 # ---------------------------------------------------------------------------
-# v3.0.0 plugin-pack bootstrap - drop plugins.zip / plugins_ffmpeg.zip next to
-# the app (exe or source) and the FIRST start unpacks them into _plugins/ and
-# deletes the zip; no manual unzipping. Both packs are flat-rooted: everything
-# inside lands directly under _plugins/ (tb_*.py glue + wheels from plugins.zip,
-# _libs/ffmpeg/ffmpeg.exe + LICENSE/SOURCE from plugins_ffmpeg.zip). Idempotent:
-# only acts while a pack zip still sits next to the app, and a failed extraction
-# keeps its zip so the next start retries.
+# v3.0.0 plugin-pack bootstrap - the FROZEN exe consumes plugins.zip /
+# plugins_ffmpeg.zip: drop them next to the exe and the FIRST start unpacks them
+# into _plugins/ and deletes the zip; no manual unzipping. Both packs are
+# flat-rooted: everything inside lands directly under _plugins/ (tb_*.py glue +
+# wheels from plugins.zip, _libs/ffmpeg/ffmpeg.exe + LICENSE/SOURCE from
+# plugins_ffmpeg.zip). Idempotent: only acts while a pack zip still sits next to
+# the exe, and a failed extraction keeps its zip so the next start retries.
+# A SOURCE run (python app.py) never consumes the zips - next to the source tree
+# they are the permanent distribution copies (git-tracked), re-packed only when
+# plugins change; _plugins/ there is maintained by the dev, not by the unpacker.
 # ---------------------------------------------------------------------------
 _PLUGIN_PACKS = ("plugins.zip", "plugins_ffmpeg.zip")
 
 def _unpack_plugin_packs():
+    if not getattr(sys, "frozen", False):
+        return  # source run - the zips stay, _plugins/ is already maintained on disk
     for pack in _PLUGIN_PACKS:
         src = os.path.join(BASE_DIR, pack)
         if not os.path.isfile(src):
