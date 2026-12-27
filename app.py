@@ -1,87 +1,3 @@
-def _dbg_detector(np, vals, nax1, nax2, w2, h2, xoff, yoff, map_a, map_b, seam_blk, lo0, med0, hi0, flat, npix, idx_s):
-                A = flat.reshape(h2, w2, 3)
-                hi_ = np.maximum(np.maximum(A[..., 0], A[..., 1]), A[..., 2])
-                lo2_ = (A[..., 0] + A[..., 1] + A[..., 2]) - hi_ - np.minimum(np.minimum(A[..., 0], A[..., 1]), A[..., 2])
-                cand = (lo2_ < 8.0) & (hi_ > 64.0)
-                dom_ = np.argmax(A, axis=2)
-                if not cand.any():
-                    return None, None, None, None, None, cand, hi_, A, None, None
-                PA = np.pad(A, ((1, 1), (1, 1), (0, 0)), mode="edge")
-                domc = dom_.astype(np.int32)
-                IMAX = np.iinfo(np.int32).max
-                L = np.where(cand, np.arange(npix, dtype=np.int32).reshape(h2, w2), IMAX)
-                # ---- v2.8.0r5b: two-phase labeling. The old 10-iteration min-propagation only reached 10 hops, so a star core wider than that never converged: its root label stopped 10 px inside the blob and the bincounted sizes undercounted - the core split into fragments that all looked like <=8px components and got WRONGLY ACCEPTED (the r5 global-diff culprit). Phase 1 propagates only BOUNDARY pixels (those with a same-channel 8-neighbour candidate) until no change - interior pixels of a blob keep their own index and need no iteration; phase 2 resolves each boundary pixel's root by pointer-jumping over the label array itself (L[p] = L[L[p]] until stable), which converges in O(log) rounds regardless of chain length - no fixed hop budget anymore ----
-                B = np.zeros((h2, w2), dtype=bool)
-                for sy in (-1, 0, 1):
-                    for sx in (-1, 0, 1):
-                        if sy == 0 and sx == 0: continue
-                        ys0 = max(0, -sy); ye0 = h2 + min(0, -sy); xs0 = max(0, -sx); xe0 = w2 + min(0, -sx)
-                        ys1 = ys0 + sy; ye1 = ye0 + sy; xs1 = xs0 + sx; xe1 = xe0 + sx
-                        same = (domc[ys1:ye1, xs1:xe1] == domc[ys0:ye0, xs0:xe0]) & (L[ys0:ye0, xs0:xe0] < IMAX)
-                        B[ys1:ye1, xs1:xe1] |= same
-                _p1r = 0
-                for _p1r in range(1, 65):   # phase 1: boundary-only min-propagation; accepted clusters (<=8px) converge in <=7 rounds, the cap only guards pathological rings
-                    Ln = L.copy()
-                    for sy in (-1, 0, 1):
-                        for sx in (-1, 0, 1):
-                            if sy == 0 and sx == 0: continue
-                            ys0 = max(0, -sy); ye0 = h2 + min(0, -sy); xs0 = max(0, -sx); xe0 = w2 + min(0, -sx)
-                            ys1 = ys0 + sy; ye1 = ye0 + sy; xs1 = xs0 + sx; xe1 = xe0 + sx
-                            nb = L[ys0:ye0, xs0:xe0]
-                            same = (domc[ys1:ye1, xs1:xe1] == domc[ys0:ye0, xs0:xe0]) & (nb < IMAX) & B[ys1:ye1, xs1:xe1]
-                            Ln[ys1:ye1, xs1:xe1] = np.minimum(Ln[ys1:ye1, xs1:xe1], np.where(same, nb, Ln[ys1:ye1, xs1:xe1]))
-                    if (Ln == L).all(): break
-                    L = Ln
-                _p2r = 0
-                for _p2r in range(1, 33):   # phase 2: pointer-jump the label array - each round doubles the resolved chain length (L[p] <- min(L[p], L[L[p]])), 32 rounds resolve chains up to 2^32 px; a pixel whose label is already a root (L[L[p]]==L[p]) is done
-                    Lj = L.ravel()
-                    safe = np.where(Lj < IMAX, Lj, 0)   # non-candidates carry IMAX - clamp the gather index so Lj[Lj] stays in bounds
-                    L2 = np.where(Lj < IMAX, np.minimum(Lj, Lj[safe]), IMAX).reshape(h2, w2)
-                    if (L2 == L).all(): break
-                    L = L2
-                seeds = np.where(cand, L, -1)   # each pixel's seed index; a pixel equal to its own seed is a component root
-                roots = np.unique(seeds[cand])   # ascending = row-major seed order, same as the BFS visited order
-                sizes = np.bincount(np.where(cand, L, 0).ravel(), minlength=npix + 1)   # sizes[p>0] = members whose seed is p; index 0 = non-candidates, ignored
-                flat_i = np.arange(npix, dtype=np.int32).reshape(h2, w2)
-                is_root = (seeds == flat_i) & cand
-                root_y, root_x = np.nonzero(is_root)
-                root_flat = root_y * w2 + root_x
-                root_ok = (sizes[root_flat] <= 8)   # v2.8.0: old BFS stopped growing at 8 members - anything bigger is a star/gradient, not a hot-pixel cluster
-                big = sizes[root_flat] > 4
-                if big.any():   # v2.8.0r4 flatness gate only for 5-8 px groups - a 2-4 px group with a big spread is unequal hot pixels (the user's R maps), not a star gradient; diag on 0083.fits: 91833 rejects were ALL spread>=24, mostly size-2 R pairs at 1000+ ADU. r5: vectorized per-component min/max via sort+reduceat (was a full-array scan per root - 31s)
-                    hf = hi_.ravel(); sflat = seeds.ravel()
-                    sel = cand.ravel()
-                    comp = sflat[sel]; hv = hf[sel]
-                    order = np.argsort(comp, kind='stable')
-                    comp_s = comp[order]; hv_s = hv[order]
-                    bnd = np.flatnonzero(np.r_[True, comp_s[1:] != comp_s[:-1]])
-                    spread = np.zeros(npix, dtype=hi_.dtype)
-                    spread[comp_s[bnd]] = np.maximum.reduceat(hv_s, bnd) - np.minimum.reduceat(hv_s, bnd)
-                    root_ok[big] &= spread[root_flat[big]] < 24.0
-                acc = np.isin(L.ravel(), root_flat[root_ok]) & cand.ravel()   # EVERY member of an accepted component is replaced (BFS semantics) - marking only the root left ~half the cluster untouched and shifted the pool refit
-                acc = acc.reshape(h2, w2)
-                Aflat = A.reshape(npix, 3)
-                accf = acc.ravel()
-                nb_sum = np.zeros((h2, w2, 3)); nb_cnt = np.zeros((h2, w2), dtype=np.int32)
-                notacc = (~acc).astype(PA.dtype)   # r5d: sibling values must leave the SUM too, not just the count - the twin skips cid>=0 neighbours entirely and never adds the centre's own slot; leaking the spike value into the sum while subtracting it from n was the r5 global-diff culprit (pool refit shifted)
-                for sy in (-1, 0, 1):   # 3x3 window sums of the ORIGINAL planes (double-buffered by construction, no already-replaced value leaks into a neighbour's window), accepted siblings masked out of both sum and count
-                    for sx in (-1, 0, 1):
-                        if sy == 0 and sx == 0: continue
-                        ys0 = max(0, -sy); ye0 = h2 + min(0, -sy)   # source region = target shifted by -s (same convention as the label loop above)
-                        xs0 = max(0, -sx); xe0 = w2 + min(0, -sx)
-                        ys1 = ys0 + sy; ye1 = ye0 + sy               # target region
-                        xs1 = xs0 + sx; xe1 = xe0 + sx
-                        nb_sum[ys1:ye1, xs1:xe1] += PA[1+ys0:1+ye0, 1+xs0:1+xe0] * notacc[ys0:ye0, xs0:xe0, None]
-                        nb_cnt[ys1:ye1, xs1:xe1] += acc[ys0:ye0, xs0:xe0]
-                n = 8 - nb_cnt   # in-bounds non-sibling neighbours EXCLUDING the centre (twin's `if dy or dx` skips it) - the r4 corner guard (n=0 -> keep own value) falls out as "skip where n<=0"
-                idx = np.nonzero(accf & (n.ravel() > 0))[0]
-                if len(idx):   # AVG replacement: neighbours read from the ORIGINAL PA planes, accepted siblings excluded
-                    Aflat[idx] = nb_sum.reshape(npix, 3)[idx] / n.ravel()[idx, None]
-                # replacements read the ORIGINAL PA planes and only accepted positions are written - double-buffered by construction, no already-replaced value leaks into a neighbour's window
-                return acc, sizes, root_flat, root_ok, big, cand, hi_, A, L, seeds
-
-
-
 #!/usr/bin/env python3
 """Tiltboard - a tiny web app where posted text shows up as tilted shapes.
 
@@ -103,7 +19,6 @@ import importlib  # v3.0.0RC3: plugin registry - lazy-imports tiltboard/_plugins
 import os
 import random
 import re
-import shutil  # v3.0.0RC1: shutil.which("ffmpeg") for the stage-3 transcode detection
 import socket
 import subprocess  # v2.4.x: WMF rasterization via Windows System.Drawing
 import sys
@@ -336,128 +251,6 @@ PREVIEW_TYPES = {
 
 # v2.8rc2: the camera-RAW set _pil_rasterize routes to rawpy - derived from PREVIEW_TYPES so there is never a second hand-maintained list
 RAW_EXTS = frozenset(e.lstrip(".") for e, p in PREVIEW_TYPES.items() if p == "raw")
-
-
-def _fits_bayer_np(np, vals, nax1, nax2, w2, h2, xoff, yoff, map_a, map_b, seam_blk, lo0, med0, hi0, dst):
-    """v2.8rc5: numpy-accelerated twin of the Bayer branch inside _fits_rasterize - SAME math, SAME pass order, SAME endpoints, only the 8M-pixel python loops become array ops (the whole render drops from ~5min to seconds).
-
-    Fidelity contract with the slow path: upper-middle-of-sorted medians (len//2) everywhere instead of np.median, the same stride max(1, npix//4096) sampling, the same clamped-edge 3x3 windows, the same byte_of curve formulas - so a given frame renders byte-identical (modulo float reassociation) whichever path ran. The call site wraps this in try/except and falls through on ANY exception, so a numpy quirk can never break a render that the slow path already proved works."""
-    from PIL import Image    # lazy on purpose - same zero-dependency contract as the slow path's own import (file_preview=0 imports nothing)
-    V = np.asarray(vals, dtype=np.float64).reshape(nax2, nax1)    # vals arrives as one flat decoded list - plane() indexes it as the full sensor grid
-    npix = w2 * h2
-
-    def plane(off):
-        r0 = yoff + off // nax1
-        c0 = xoff + off % nax1
-        return V[r0:r0 + 2 * h2:2, c0:c0 + 2 * w2:2]
-
-    # ---- demosaic (seam split identical: columns >= seam_blk take the row-flipped map_b) ----
-    R = plane(map_a[0]); G = (plane(map_a[1]) + plane(map_a[3])) * 0.5; B = plane(map_a[2])
-    if map_b is not None:
-        cols = np.arange(w2)[None, :]
-        R = np.where(cols < seam_blk, R, plane(map_b[0]))
-        G = np.where(cols < seam_blk, G, (plane(map_b[1]) + plane(map_b[3])) * 0.5)
-        B = np.where(cols < seam_blk, B, plane(map_b[2]))
-    rgb = np.stack((R, G, B), axis=-1)
-
-    sst = max(1, npix // 4096)
-    idx_s = np.arange(0, npix, sst)
-    raw_samp = [rgb.reshape(npix, 3)[idx_s, ch] for ch in range(3)]   # pre-subtract sample per channel - the smooth's noise calibration must read this, not the floored planes
-
-    # ---- msub: per-channel sky median subtracted in linear space, floored at zero ----
-    msub_on = True   # v2.8.0: always on (validated)
-    if msub_on:
-        flat = rgb.reshape(npix, 3)
-        samp = flat[idx_s]
-        for ch in range(3):
-            med_c = np.sort(samp[:, ch])[len(samp) // 2]
-            flat[:, ch] = np.maximum(flat[:, ch] - med_c, 0.0)
-        # gtail/gboost: one top-100 median per channel of the post-subtract residuals, auto violet/green balance (re-sampled AFTER the floor - the slow path reads rgb_f here, not the pre-subtract draw)
-        psamp = flat[idx_s]
-        gtail = []
-        for ch in range(3):
-            t_all = np.sort(psamp[:, ch])
-            tail = t_all[-100:] if len(t_all) >= 3 else t_all
-            gtail.append(tail[len(tail) // 2])
-        rb_mid = (gtail[0] + gtail[2]) * 0.5
-        auto_g = (rb_mid / gtail[1]) if (gtail[1] > 1e-9 and rb_mid > 1e-9) else 1.0
-        gboost = min(8.0, max(0.0, auto_g * 0.95))   # v2.8.0: validated auto violet/green balance x0.95
-        if gboost != 1.0:
-            flat[:, 1] *= gboost
-        # ---- v2.8.0 hot-pixel one-pass detector (replaces the old fits_median3 / float-median idea): a hot pixel is a saturated single-channel spike - after demosaic one channel reads bright while the other two sit at the zero floor (his FF0000 / 00FF00 / 0000FF rule in display space). v2.8.0r2: the old isolation gate (all 8 neighbours dark) only ever fixed the OUTERmost member of a touching cluster, leaving the R/G/B "maps" half-cleaned - candidacy now has NO isolation requirement, candidates are grouped into 8-connected components and a component is accepted only when COMPACT (<=8 px) and FLAT-TOPPED (max-min of the bright channel inside it < 24 ADU): star cores have gradients and are bigger, so they survive untouched. Each accepted pixel is replaced by the average of its 8 neighbours from the ORIGINAL planes, EXCLUDING other members of the same component (3x3 block falls back to the plain 8-neighbour average). Runs BEFORE the pool refit so the mapper endpoints follow the cleaned data. Gates are ADU thresholds in this linear signal space. Numpy twin of the slow-path loop - same gates, same replacement ----
-        if w2 >= 3 and h2 >= 3:
-            A = flat.reshape(h2, w2, 3)   # flat is a view of the demosaic output - writes land in rgb itself, no second buffer needed
-            hi_ = np.maximum(np.maximum(A[..., 0], A[..., 1]), A[..., 2])
-            lo2_ = (A[..., 0] + A[..., 1] + A[..., 2]) - hi_ - np.minimum(np.minimum(A[..., 0], A[..., 1]), A[..., 2])   # second-largest of the three channels without a sort
-            cand = (lo2_ < 8.0) & (hi_ > 64.0)   # two channels at the zero floor AND one clear spike - no isolation gate any more, clusters qualify as candidates too
-            dom_ = np.argmax(A, axis=2)   # v2.8.0r3: dominant channel per pixel - components only link SAME-channel candidates, so touching R/G/B maps stay separate groups instead of merging into one rejectable blob
-            if cand.any():
-                PA = np.pad(A, ((1, 1), (1, 1), (0, 0)), mode="edge")
-                # ---- v2.8.0r5: numpy label propagation replaces the per-seed python BFS - same components (same-channel 8-connected candidates, row-major seed order irrelevant since the gates are order-independent), only the grouping becomes array ops ----
-                acc, sizes, root_flat, root_ok, big, cand, hi_, A, L, seeds = _dbg_detector(np, vals, nax1, nax2, w2, h2, xoff, yoff, map_a, map_b, seam_blk, lo0, med0, hi0, flat, npix, idx_s)
-        # pool refit: mapper endpoints follow the post-subtract data (median black point, R/B-only top-100 white point)
-        ps = np.sort(flat[idx_s].ravel())
-        med0 = ps[len(ps) // 2]
-        rb = np.sort(flat[idx_s][:, [0, 2]].ravel())
-        hi0 = rb[-100:][min(len(rb), 100) // 2]
-        if hi0 <= med0: hi0 = ps[-1]
-        lo0 = ps[0]
-        _bp2 = ps[min(len(ps) - 1, max(0, int(0.55 * (len(ps) - 1))))]   # v2.8.0: validated 0.55 black-point quantile
-        med0 = _bp2   # v2.8rc5: the dial value IS the black point at every position (0=max-pool -> sky reads pure 0, per his "1=top 4096 of black" spec)
-        if hi0 <= med0: hi0 = med0 + 1.0   # ...and when the dial lands at/above the white point, raise the effective ceiling one ADU over it (this block owns med0/hi0 from here on, the caller's values never reach to8)
-
-    # ---- smooth: linear-space edge-preserving (hat-kernel) blend before stretch ----
-    _sm_v = 0.55   # v2.8.0: validated smooth strength (was fits_smooth knob)
-    wide_on = False   # v2.8.0: wide5 off (was fits_wide5 knob)
-    if _sm_v > 0:
-        sig_max = 0.0
-        for rs in raw_samp:
-            if not len(rs): continue
-            rs_s = np.sort(rs)
-            m0 = rs_s[len(rs_s) // 2]
-            dev = np.sort(np.abs(rs - m0))
-            sig_max = max(sig_max, dev[len(dev) // 2] * 1.4826)
-        s_eff = (sig_max if sig_max > 1e-9 else 1.0) * _sm_v
-        if npix > 8_000_000 and w2 >= 8 and h2 >= 8:
-            wq = (w2 - 4) // 4 + 1
-            hq = (h2 - 4) // 4 + 1
-            C = rgb[:4 * hq, :4 * wq].reshape(hq, 4, wq, 4, 3).sum(axis=(1, 3)) * 0.0625
-        else:
-            wq, hq = w2, h2
-            C = rgb
-        inv_s2 = 1.0 / (s_eff * s_eff)
-        wr = 1
-        P = np.pad(C, ((wr, wr), (wr, wr), (0, 0)), mode="edge")
-        acc = np.zeros_like(C); wsum = np.zeros_like(C)
-        for dy in range(-wr, wr + 1):
-            for dx in range(-wr, wr + 1):
-                if not (dy or dx): continue
-                u = P[wr + dy:wr + dy + hq, wr + dx:wr + dx + wq]
-                d = np.abs(C - u)
-                wgt = np.where(d < s_eff, 1.0 - d * d * inv_s2, 0.0)
-                acc += wgt * u; wsum += wgt
-        C = (C + acc) / (1.0 + wsum)
-    else:
-        wq, hq = w2, h2
-
-    # ---- to8: asinh-50 mapper, vectorized (v2.8.0: only the validated asinh curve remains) ----
-    arr = C if _sm_v > 0 else rgb
-    if hi0 == lo0:
-        out8 = np.full((hq, wq), 127, dtype=np.uint8)
-        out = np.repeat(out8[:, :, None], 3, axis=-1)
-    else:
-        u = (arr - med0) / (hi0 - med0)
-        t = np.arcsinh(np.maximum(u, 0.0) * 50.0) / _np.arcsinh(50.0)
-        out = np.floor(t * 255.0 + 0.5)
-        out = np.where(u <= 0.0, 0.0, out)
-        out = np.clip(out, 0, 255).astype(np.uint8)
-
-    buf8 = bytearray(np.ascontiguousarray(out).tobytes())
-    _fits_poststretch(buf8, wq, hq, 3)
-    _fits_sky_smooth(buf8, wq, hq, 64.0)   # v2.8.0: 64-ADU grain smoothing on the smoothed-grid exit (validated)
-    im = Image.frombytes("RGB", (wq, hq), bytes(buf8))
-    im.save(dst, "PNG")
-    return True
 
 
 def _fits_sky_smooth(buf8: bytearray, wpx: int, hpx: int, thresh: float) -> None:
@@ -694,12 +487,15 @@ def _fits_rasterize(src: str, dst: str) -> bool:
                             if best_s is not None and best_gap >= tol:
                                 seam_blk = best_s    # interface found in pixel content itself, not at a hard-coded fraction; his ground-truth measurement put this boundary at output col ~497/498 and both uploads resolve to pair 500 - the demosaic split below consumes it directly
                         map_b = corner_offs(bayerpat[2]+bayerpat[3]+bayerpat[0]+bayerpat[1]) if seam_blk is not None else None    # the measured discontinuity swaps ROW parity (panels stitched with an odd row offset), so the right region's true pattern is the declared one with its two rows exchanged: TL<->BL and TR<->BR, i.e. chars 0<->2 and 1<->3 - GRBG becomes BGGR exactly, nothing else changes
-                        if _np is not None:   # v2.8rc5: optional numpy fast path - same pipeline vectorized; any failure falls through to the untouched pure-python loops below
-                            try:
-                                if _fits_bayer_np(_np, vals, nax1, nax2, w2, h2, xbayroff, ybayroff, map_a, map_b, seam_blk, lo_all, black_pt, hi_ref, dst):
-                                    return True
-                            except Exception:
-                                log.warning("fits numpy fast path failed - falling back to pure-python loops", exc_info=True)
+                        if _np is not None:   # v3.0.0RC4: numpy fast path lives in the tb_fits plugin - same pipeline vectorized; any failure falls through to the untouched pure-python loops below
+                            m = _plugin_map_get().get(".fits")
+                            if m is not None and hasattr(m, "bayer_np"):
+                                try:
+                                    if m.bayer_np(_np, vals, nax1, nax2, w2, h2, xbayroff, ybayroff, map_a, map_b, seam_blk, lo_all, black_pt, hi_ref, dst,
+                                                  poststretch=_fits_poststretch, sky_smooth=_fits_sky_smooth):
+                                        return True
+                                except Exception:
+                                    log.warning("fits numpy fast path failed - falling back to pure-python loops", exc_info=True)
                         rgb_f = [0.0] * (w2 * h2 * 3)   # v2.8rc3 fix: demosaic lands in physical-signal FLOAT space first instead of straight into stretched bytes - the median denoise has to run on true R/G/B channel planes BEFORE byte_of, because a raw-Bayer-space window mixes channels (the washed-color / crushed-contrast defect), and filtering AFTER stretch would also eat point sources out of 8-bit data
                         for out_idx in range(w2 * h2):
                             m = map_b if (map_b is not None and (out_idx % w2) >= seam_blk) else map_a    # every output column at/after the measured interface demosaics with the row-flipped corner offsets, everything before keeps the declared ones - his x:0..497 good / 498-onwards film measurement maps onto exactly this split
@@ -890,17 +686,6 @@ def _fits_rasterize(src: str, dst: str) -> bool:
         return False   # walked every HDU and found nothing renderable (header-only files, all-extension cubes) -> honest download-only card
 
 
-def _fmt_size(n: int) -> str:
-    """v2.5.0: human-readable byte size for archive listings (KB/MB/GB, one decimal)."""
-    if n >= 1 << 30:
-        return f"{n / (1 << 30):.1f} GB"
-    if n >= 1 << 20:
-        return f"{n / (1 << 20):.1f} MB"
-    if n >= 1 << 10:
-        return f"{n / (1 << 10):.1f} KB"
-    return f"{n} B"
-
-
 def _is_archive_name(name: str) -> bool:
     """v2.5.0: an archive container OR one of its split volumes (backup.zip.001 / backup.tar.z01).
 
@@ -918,107 +703,8 @@ def _is_archive_name(name: str) -> bool:
     return head.endswith((".zip", ".tar"))
 
 
-def _split_volumes_on_disk(real: str, last_segment: str):
-    """v2.5.0: sibling volume parts of this split on disk - None when there are none.
-
-    A part is a sibling only if its base name matches (case-insensitive), so .zip and .tar
-    splits sharing a directory never get mixed up; digit (.NNN) and zNN segments both count."""
-    head, _dot, _last = os.path.basename(real).rpartition(".")
-    siblings = sorted(p for p in os.listdir(os.path.dirname(real))
-                      if _is_archive_name(p)
-                      and (p[:-len(last_segment)].lower() + "." == head.lower() + "."
-                           or p.startswith(head + ".")))
-    return siblings
-
-
-def _libarchive_entries(real: str):
-    """v2.5 rc4: lazy libarchive listing hop - shared by the direct cab/iso branch and the 7z/rar
-    fallback chains. The pinned DLL is vendored next to app.py (never on PATH); LA_LIBRARY_FILEPATH
-    must point at it BEFORE 'libarchive' is first imported because PyEasyArchive resolves and loads
-    the native library at import time, not per call. Entries are consumed INSIDE the with-block -
-    ctypes handles die when that context exits. Returns [(path, is_dir, size), ...]; None (after one
-    one-shot console warning) when either half of the backend is absent; read errors propagate."""
-    dll = os.path.join(os.path.dirname(__file__), "_libs", "libarchive-3.8.11-msvc-x64", "libarchive.dll")
-    if not os.path.exists(dll):
-        if not getattr(_libarchive_entries, "_warned_nodll", False):   # one warning per process, never per render
-            _libarchive_entries._warned_nodll = True
-            log.warning("libarchive preview unavailable - pinned DLL missing at tiltboard/_libs/libarchive-3.8.11-msvc-x64/libarchive.dll (cab/iso previews and the 7z/rar fallback chains need it)")
-        return None
-    os.environ.setdefault("LA_LIBRARY_FILEPATH", dll)   # setdefault: an ops-set env value still wins
-    try:
-        from libarchive.adapters.archive_read import file_reader   # PyEasyArchive glue - no top-level re-export in 0.4.x
-    except ImportError:
-        if not getattr(_libarchive_entries, "_warned_noglue", False):
-            _libarchive_entries._warned_noglue = True
-            log.warning("libarchive preview unavailable - PyEasyArchive glue missing from interpreter; pip install libarchive==0.4.7 (its wheel build needs LA_LIBRARY_FILEPATH exported first)")
-        return None
-    with file_reader(real) as r:   # read errors raise here -> the caller's except gives the card line
-        entries = []
-        for e in r:                # consume INSIDE the context - pathname/size/filetype dangle after exit
-            nm = (e.pathname or "").replace("\\", "/")
-            if not nm or nm == ".":   # ISO9660 emits a leading '.' root entry - nothing to attach
-                continue
-            is_dir = bool(e.filetype.IFDIR)
-            entries.append((nm, is_dir, 0 if is_dir else int(e.size)))
-        return entries
-
-
-_media_meta_cache = {}   # v3.0.0RC1: (realpath, mtime) -> one-line metadata string; the mtime in the key makes it self-invalidating, no TTL needed
-MEDIAINFO_EXTS = (".avi", ".mkv", ".mka", ".wma", ".mpg", ".mpeg")   # v3.0.0RC1: the stage-2 containers - the /media/ transcode route's guard shares this one tuple
-_MEDIA_ENC_LOCK = threading.Lock()   # v3.0.0RC2: guards the .part.webm lock-file claim so two probes never stack duplicate ffmpeg processes on one file
-
-
-def _media_meta(real: str, name: str) -> str:
-    """v3.0.0RC1 stage 2: one honest metadata line for the containers browsers can't play inline
-    (.avi/.mkv/.mka/.wma/.mpg/.mpeg) - the card shows this instead of a dead player; big card offers
-    the ffmpeg transcode (stage 3) when a binary is around.
-
-    pymediainfo is imported lazily INSIDE the function - the zero-dependency contract holds exactly
-    like py7zr/rarfile: a wheel-less board degrades to one honest line (plus a one-shot console
-    warning), and file_preview:0 never imports it because the route is never hit. MediaInfo.parse is
-    header metadata only - no frames are decoded. Returns a short text line, never raises."""
-    key = None
-    try:
-        key = (real, os.path.getmtime(real))
-        hit = _media_meta_cache.get(key)
-        if hit is not None:
-            return hit
-    except OSError:
-        key = None
-    line = None
-    no_lib = False
-    try:
-        from pymediainfo import MediaInfo   # lazy - the hidden-import contract, same as rawpy/py7zr
-        mi = MediaInfo.parse(real)
-        gen = next((t for t in mi.tracks if t.track_type in ("General", None)), None)
-        vid = next((t for t in mi.tracks if t.track_type == "Video"), None)
-        aud = next((t for t in mi.tracks if t.track_type == "Audio"), None)
-        parts = []
-        if gen and gen.duration:
-            ms = int(float(gen.duration))
-            parts.append("%02d:%02d:%02d" % (ms // 3600000, ms % 3600000 // 60000, ms % 60000 // 1000))
-        if gen and gen.overall_format:
-            parts.append(gen.overall_format)
-        if vid:
-            res = "%sx%s" % (vid.width, vid.height) if vid.width and vid.height else ""
-            codec = vid.format or "video"
-            parts.append(" ".join(x for x in (codec, res) if x))
-        if aud:
-            parts.append(aud.format or "audio")
-        if parts:
-            line = " | ".join(parts)
-    except ImportError:
-        no_lib = True
-        if not getattr(_media_meta, "_warned", False):   # one warning per process, never per render
-            _media_meta._warned = True
-            log.warning("media metadata unavailable - pymediainfo missing from interpreter; pip install pymediainfo (dev) or add collect_all('pymediainfo') to tiltboard.spec before exe rebuild")
-    except Exception as e:
-        log.warning("media metadata failed for %s - %r", name, e)   # full detail to server console; card stays short
-    if line is None:
-        line = "no metadata reader on this board (pymediainfo)" if no_lib else "no metadata for this file"
-    if key is not None:
-        _media_meta_cache[key] = line
-    return line
+MEDIAINFO_EXTS = (".avi", ".mkv", ".mka", ".wma", ".mpg", ".mpeg")   # v3.0.0RC1: the stage-2 containers - the /media/ transcode route's guard shares this one tuple; v3.0.0RC4: metadata + encode moved to _plugins/tb_media.py, core keeps only the ext guard + the encode lock
+_MEDIA_ENC_LOCK = threading.Lock()   # v3.0.0RC2: guards the .part.webm lock-file claim so two probes never stack duplicate ffmpeg processes on one file (the encode itself lives in _plugins/tb_media.py since RC4)
 
 
 # ---------------------------------------------------------------------------
@@ -1441,243 +1127,44 @@ def _office_text_listing(real: str, name: str, full: bool = False):
 
 
 def _archive_listing(real: str, name: str, full: bool = False):
-    """v2.5 rc4: plain-text listing of an archive for in-card preview (stdlib + pinned libarchive DLL;
-    .7z via lazy
-    py7zr import; .rar via lazy rarfile - both degrade to one honest card line when the lib is absent).
+    """v3.0.0RC4: plain-text listing of an archive for in-card preview.
 
-    Rar files return explicit directory entries (unlike zip/tar which imply them); the setdefault
-    node merge below dedupes those into single nodes, so the tree walker stays untouched.
+    Thin dispatcher now - the entry-collection + tree-walk logic moved into
+    _plugins/archive_core.py (collectors + render_tree), and 7z/rar/cab/iso are
+    served by registry plugins (tb_7z, tb_rar, tb_libarchive) that lazy-import
+    their wheel inside listing(). zip/tar stay stdlib and go through the
+    archive_core collectors directly.
 
-    Rendered as a directory tree: root-level entries get the folder/page glyphs, everything
-    below them uses ├─ / └─ connectors (no repeated path prefixes), sizes on files only.
-    The listing is capped server-side like plain text: 19 entry lines plus one ellipsis tail
-    line = the same full 20-line budget a text preview shows in its card; full=True (v2.6rc2 zoom
-    view) lifts that to a 4096-entry safety bound so huge archives stay bounded in memory.
-    Splits (.zip.001 /
-    .tar.z01) cannot open - report how
-    many volume parts exist on disk instead.
+    Rendered as a directory tree: root-level entries get the folder/page glyphs,
+    everything below them uses ├─ / └─ connectors (no repeated path prefixes),
+    sizes on files only. Capped server-side: 19 entry lines + one ellipsis tail
+    = 20 lines; full=True (v2.6rc2 zoom view) lifts to a 4096-entry safety bound.
+    Splits (.zip.001 / .tar.z01) report how many volume parts exist on disk.
 
-    Returns (text, ok). A tar opened with r:* covers .tar and .tgz; a bare .gz that is not a
-    tarball is treated as one gzip-wrapped file."""
-    # v2.6RC1: exactly ONE trailing space per glyph - tree lines, split-volume siblings and the bare-.gz line
-    # all concatenate these straight onto filenames; wider padding used to show up as double/triple gaps
-    FOLDER = "\U0001F4C1 "
-    PAGE = "\U0001F4C4 "
-    MAX_LINES = 19 if not full else 4096   # card budget: 19 entries + ellipsis tail = exactly 20 lines, like a text preview;
-                                           # zoom view lifts to the safety bound, _walk's omitted counter stays honest either way
+    Returns (text, ok). A tar opened with r:* covers .tar and .tgz; a bare .gz
+    that is not a tarball is treated as one gzip-wrapped file."""
+    ext = os.path.splitext(name)[1].lower()
+    if ext in (".7z", ".rar", ".cab", ".iso"):
+        # registry dispatch - each plugin lazy-imports its wheel (py7zr / rarfile /
+        # libarchive DLL) and returns the final rendered text (tree or honest line)
+        return (_plugin_listing(ext, real, name, full), True)
     try:
-        # plain .zip; digit parts (.002) AND WinZip-style zNN parts also arrive here when their
-        # zip/tar base is a known container - BadZipFile/TarError below turns them into hints.
-        entries = []
-        if name.lower().endswith(".7z"):
-            # 7z needs py7zr - imported lazily so a wheel-less environment degrades to one honest
-            # card line; list() reads directory-header metadata only and never decompresses anything.
-            try:
-                import py7zr
-                with py7zr.SevenZipFile(real, mode="r") as z:
-                    for fi in sorted(z.list(), key=lambda f: (not f.is_directory, f.filename.lower())):
-                        entries.append((fi.filename.replace("\\", "/"), fi.is_directory,
-                                        0 if fi.is_directory else (fi.uncompressed or 0)))
-            except ImportError:
-                if not getattr(_archive_listing, "_py7zr_warned", False):   # one warning per process, never per render
-                    _archive_listing._py7zr_warned = True
-                    log.warning("7z preview unavailable - py7zr missing from interpreter; pip install py7zr (dev) or add collect_all('py7zr') to tiltboard.spec before exe rebuild")
-                try:   # rc4 chain hop - libarchive lists 7z natively when py7zr is absent
-                    entries = _libarchive_entries(real)
-                except Exception as e:
-                    log.warning("7z listing via libarchive failed for %s - %r", name, e)
-                    return ("unreadable or protected 7z - download below", False)
-                if entries is None:   # neither reader on this board at all
-                    return ("no 7z reader installed on this board", False)
-            except Exception as e:                 # corrupt container / password-protected archive etc.
-                log.warning("7z listing failed for %s - %r", name, e)   # full detail to server console; card stays short
-                return ("unreadable or protected 7z - download below", False)
-        elif name.lower().endswith(".rar"):
-            # rar needs rarfile - imported lazily like py7zr; infolist() reads header metadata only and
-            # never decompresses anything (WinRAR/unrar.dll would be required for extraction, which cards don't do)
-            try:
-                import rarfile
-                with rarfile.RarFile(real) as rf:
-                    for fi in sorted(rf.infolist(), key=lambda f: (not f.is_dir(), f.filename.lower())):
-                        entries.append((fi.filename.replace("\\", "/"), fi.is_dir(),
-                                        0 if fi.is_dir() else fi.file_size))
-            except ImportError:
-                if not getattr(_archive_listing, "_rarfile_warned", False):   # one warning per process, never per render
-                    _archive_listing._rarfile_warned = True
-                    log.warning("rar preview unavailable - rarfile missing from interpreter; pip install rarfile (dev) or add collect_all('rarfile') to tiltboard.spec before exe rebuild")
-                try:   # rc4 chain hop - libarchive lists rar natively when rarfile is absent
-                    entries = _libarchive_entries(real)
-                except Exception as e:
-                    log.warning("rar listing via libarchive failed for %s - %r", name, e)
-                    return ("unreadable or protected rar - download below", False)
-                if entries is None:   # neither reader on this board at all
-                    return ("no rar reader on this board", False)
-            except Exception as e:                 # corrupt container / password-protected archive etc.
-                log.warning("rar listing failed for %s - %r", name, e)   # full detail to server console; card stays short
-                return ("unreadable or protected rar - download below", False)
-        elif name.lower().endswith((".cab", ".iso")):   # rc4 - no python stdlib covers these; libarchive direct
-            try:
-                entries = _libarchive_entries(real)   # helper warns once to console when a half of the backend is absent
-            except Exception as e:                    # corrupt cab/iso etc. - full detail to server console, card stays short
-                log.warning("cab/iso listing failed for %s - %r", name, e)
-                return ("unreadable " + name.rsplit(".", 1)[-1] + " - download below", False)
-            if entries is None:                       # board genuinely has no reader for this container family
-                return (name.rsplit(".", 1)[-1].capitalize() + " preview unavailable on this board", False)
-        elif name.lower().endswith(".msi"):           # MSI = OLE compound database; stdlib _msi only - zero deps on Windows builds
-            try:
-                import warnings as _warnings
-                with _warnings.catch_warnings():      # msilib is slated for removal in 3.13 - silence the one-shot DeprecationWarning
-                    _warnings.simplefilter("ignore")
-                    import msilib                     # pulls the raw _msi C extension via `from _msi import *`
-            except ImportError:                       # no _msi on non-Windows interpreter builds
-                if not getattr(_archive_listing, "_msilib_warned", False):
-                    _archive_listing._msilib_warned = True
-                    log.warning("msi preview unavailable - stdlib msilib/_msi absent from this python build (Windows-only C extension)")
-                return ("no msi reader on this board", False)
-            try:
-                db = msilib.OpenDatabase(real, False)  # OpenDatabase(path, persist); persist=False lists an existing msi
-
-                def _rows(sql):
-                    v = db.OpenView(sql)
-                    v.Execute(msilib.CreateRecord(0))   # unbound statements still take a zero-field record
-                    out = []
-                    r = v.Fetch()
-                    while r is not None:
-                        n = r.GetFieldCount()           # Records are positional - no column names, schema.py gives the order
-                        row = []
-                        for i in range(n):
-                            s = r.GetString(i + 1) or ""
-                            row.append(int(s) if s.isdigit() else s)
-                        out.append(row)
-                        r = v.Fetch()
-                    return out
-                dmap = {}    # dir id -> (parent id, long path segment); DefaultDir uses SHORT~1|Long encoding
-                for row in _rows("SELECT * FROM Directory"):
-                    if len(row) >= 3 and isinstance(row[0], str):
-                        seg = (row[2] or "").split("|")[-1]
-                        dmap[row[0]] = ((row[1] or ""), seg)
-                cdir = {}    # component id -> dir id via Component.Directory_ (schema.py position 3)
-                for row in _rows("SELECT * FROM Component"):
-                    if len(row) >= 3 and isinstance(row[0], str):
-                        cdir[row[0]] = row[2] or ""
-
-                def _dirpath(comp_id):
-                    d, seen = cdir.get(comp_id), set()
-                    parts = []
-                    while d and d in dmap and d not in seen:   # stops at null/self parent (install root)
-                        seen.add(d)
-                        par, seg = dmap[d]
-                        if seg and seg.lower() != "sourcedir":  # TARGETDIR's own name is a property placeholder, not a path part
-                            parts.append(seg)
-                        d = par
-                    return "/".join(reversed(parts))
-                for row in _rows("SELECT * FROM File"):
-                    if len(row) >= 4 and isinstance(row[0], str):
-                        fname = (row[2] or "").split("|")[-1]
-                        size = row[3] if isinstance(row[3], int) else 0
-                        rel = _dirpath(row[1])
-                        entries.append(((rel + "/" + fname) if rel else fname, False, size))
-                db.Close()
-            except Exception as e:   # malformed msi, missing tables etc. - console gets full detail, card stays short
-                log.warning("msi listing failed for %s - %r", name, e)
-                return ("unreadable msi - download below", False)
-        elif name.lower().endswith(".zip") or (_is_archive_name(name)
-                                               and not name.lower().endswith((".tar", ".tgz", ".gz"))):
+        import archive_core as ac
+        if ext == ".msi":
+            # MSI = OLE compound database; stdlib msilib only - zero deps on Windows builds
+            entries, err = ac.collect_msi(real, name)
+        elif ext == ".zip" or (ac.is_archive_name(name)
+                               and not name.lower().endswith((".tar", ".tgz", ".gz"))):
             # plain .zip - a split volume (.001) also arrives here when its zip part is first
-            with zipfile.ZipFile(real) as z:
-                for info in sorted(z.infolist(), key=lambda i: (not i.is_dir(), i.filename.lower())):
-                    entries.append((info.filename.replace("\\", "/"), info.is_dir(),
-                                    0 if info.is_dir() else info.file_size))
+            entries, err = ac.collect_zip(real, name)
         else:
-            with tarfile.open(real, mode="r:*") as t:  # r:* auto-detects gzip/bzip2/xz wrappers
-                for m in sorted(t.getmembers(), key=lambda x: (not x.isdir(), x.name.lower())):
-                    entries.append((m.name.replace("\\", "/"), m.isdir(),
-                                    0 if m.isdir() else m.size))
-        # implicit tree from paths - archives rarely list parent dirs, so create them on demand.
-        # Each map level is a bare name -> node dict; a node's own contents live under its
-        # "children" key, and _walk recurses by handing that children map down verbatim,
-        # exactly like the top-level call. No special case for depth 0 vs. deeper levels.
-        root_children = {}   # depth-0 entries; same bare name -> node shape every nd["children"] below it has
-        for path, is_dir, size in entries:
-            segs = [seg for seg in path.split("/") if seg]
-            if not segs:                                   # a stray "/" root entry - nothing to attach
-                continue
-            cmap = root_children
-            for part in segs[:-1]:                         # intermediate folders - implicit dirs on demand,
-                node = cmap.setdefault(part, {"children": {}, "is_dir": False, "size": 0})
-                cmap = node["children"]                    # always descended via the dedicated children map so
-                                                           # name keys and reserved metadata never share one dict again
-            node = cmap.setdefault(segs[-1], {"children": {}, "is_dir": False, "size": 0})
-            node["is_dir"] = node["is_dir"] or is_dir      # final segment: the entry itself (file or explicit dir)
-            node["size"] = max(node["size"], size)         # duplicate names: keep the bigger listing
-        lines, omitted = [], [0]
-
-        def _sorted_children(children_dict):
-            """Folder-first then alphabetical at every depth. Input is the bare name -> node map.
-            A node counts as a folder if it says so explicitly OR still has children of its own
-            (implicit parents created on demand for paths like a/b/c.txt never get an explicit dir entry)."""
-            def _is_folder(nd): return nd["is_dir"] or bool(nd["children"])
-            return sorted(children_dict.items(),
-                          key=lambda kv: (not _is_folder(kv[1]), kv[0].lower()))
-
-        def _count_entries(dct):
-            """Total entries in a children map including every descendant level."""
-            return sum(1 + _count_entries(nd["children"]) for nd in dct.values())
-
-        def _walk(children_dict, prefix="", depth=0):
-            """Recursive DFS tree walk. Emits one line per entry until the 20-line budget is
-            spent. Depth-0 (root) entries are drawn bare; every deeper level uses ├─ / └─
-            connectors plus ancestor continuation prefixes so subfolder trees stay readable."""
-            items = _sorted_children(children_dict)
-            for idx, (cname, cdata) in enumerate(items):
-                if len(lines) >= MAX_LINES:
-                    # count this entry plus everything still queued behind it at any depth
-                    omitted[0] += sum(1 + _count_entries(cdata_tail["children"])
-                                     for _cname, cdata_tail in items[idx:])
-                    break
-                conn = "" if depth == 0 else ("\u2514\u2500 " if idx == len(items) - 1 else "\u251c\u2500 ")
-                glyph = FOLDER if cdata["is_dir"] or bool(cdata["children"]) else PAGE
-                tail = f"  ({_fmt_size(cdata['size'])})" if not cdata["is_dir"] and not cdata["children"] else ""
-                lines.append(prefix + conn + glyph + cname + tail)
-                # build the continuation prefix for this node's own children:
-                # non-final siblings keep a │ column; final siblings leave it blank
-                cont = prefix + (("\u2502   " if idx < len(items) - 1 else "    ") if depth > 0 else "")
-                # always recurse when children exist: a budget-exhausted inner walk still runs
-                # its top-of-loop count so the last emitted folder's subtree lands in omitted
-                if cdata["children"]:
-                    _walk(cdata["children"], cont, depth + 1)
-        _walk(root_children)
-        text = "\n".join(lines)
-        if omitted[0] > 0:
-            text += f"\n\u2026 {omitted[0]} more entr{'y' if omitted[0] == 1 else 'ies'}"
-        return (text, True)
-    except zipfile.BadZipFile:
-        head, dot, last = name.rpartition(".")
-        if _is_archive_name(name):                   # split volume (.zip.001 / .tar.z01 etc.) - list the sibling parts found
-            siblings = _split_volumes_on_disk(real, last)
-            if len(siblings) > 1:                    # real split archive -> name every part present on disk
-                return (f"\u2026 split archive ({len(siblings)} volume{'s' if len(siblings) == 1 else 's'} on disk):\n"
-                        + "\n".join(PAGE + s for s in siblings), True)
-            return (f"{last}: split-volume part - the other parts are missing", False)
-        return ("not a readable archive - download below", False)          # plain .zip that won't open
-    except tarfile.TarError:
-        if name.lower().endswith(".gz") and not name.lower().endswith((".tgz", ".tar.gz")):
-            # bare .gz whose content is not a tarball at all = one compressed plain file
-            try:
-                with gzip.open(real, mode="rb") as _g:
-                    return (PAGE + os.path.basename(name)[: -len(".gz")] + f"  ({_fmt_size(os.path.getsize(real))})", True)
-            except OSError:
-                pass
-        if _is_archive_name(name):                   # split volume (.zip.NNN / .tar.zNN) on a container base
-            head, dot, last = name.rpartition(".")
-            siblings = _split_volumes_on_disk(real, last)
-            if len(siblings) > 1:                    # real split archive -> name every part present on disk
-                return (f"\u2026 split archive ({len(siblings)} volume{'s' if len(siblings) == 1 else 's'} on disk):\n"
-                        + "\n".join(PAGE + s for s in siblings), True)
-            return (f"{last}: split-volume part - the other parts are missing", False)
-    except OSError as e:
+            entries, err = ac.collect_tar(real, name)
+        if err is not None:
+            return err
+        return ac.render_tree(entries, name, full)
+    except Exception as e:
+        log.warning("archive listing of %s failed: %r", name, e)
         return (f"archive listing failed ({e})", False)
-    return (f"{name}: unknown archive format or corrupted file", False)
 
 
 def load_config() -> dict:
@@ -5324,7 +4811,8 @@ class Handler(BaseHTTPRequestHandler):
             # never raw bytes; big card offers the ffmpeg transcode on top of it in stage 3.
             if PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "mediainfo" and qs.get("mediainfo") == ["1"]:
                 try:  # fail-soft: a metadata problem degrades to a note, never a 404 the browser can't display
-                    meta_line = _media_meta(real, name)
+                    _mmod = _plugin_map_get().get(os.path.splitext(name)[1].lower())   # v3.0.0RC4: tb_media owns the metadata line now
+                    meta_line = _mmod.meta(real, name) if _mmod else "no metadata reader on this board (tb_media plugin)"
                 except Exception as e:
                     meta_line = f"metadata failed ({e}) - download below"
                 self._send(200, meta_line.encode("utf-8"),
@@ -5507,14 +4995,10 @@ class Handler(BaseHTTPRequestHandler):
         cache_dir = os.path.join(BASE_DIR, "_cache", "media")
         cached = os.path.realpath(os.path.join(cache_dir, os.path.basename(name) + ".webm"))
         if not (os.path.isfile(cached) and os.path.getmtime(cached) >= os.path.getmtime(real)):
-            ff = shutil.which("ffmpeg")
-            if not ff:
-                try:  # lazy import - the wheel ships a full static binary; absent on a slim install
-                    from static_ffmpeg import run as _sf_run
-                    ff = _sf_run.get_or_fetch_platform_executables_else_raise()[0]
-                except Exception as e:
-                    log.warning("media transcode of %s: no ffmpeg on PATH and static-ffmpeg unavailable (%s) - card stays metadata + download",
-                                name, type(e).__name__)
+            _mmod = _plugin_map_get().get(os.path.splitext(name)[1].lower())   # v3.0.0RC4: tb_media owns ffmpeg detection + the encode
+            ff = _mmod.find_ffmpeg(name) if _mmod else None
+            if not ff and not _mmod:
+                log.warning("media transcode of %s: no tb_media plugin loaded - card stays metadata + download", name)
             if ff:
                 os.makedirs(cache_dir, exist_ok=True)
                 tmp = cached + ".part.webm"
@@ -5523,7 +5007,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not already:
                         open(tmp, "wb").close()   # the lock file: whoever creates it owns the encode
                 if not already:
-                    threading.Thread(target=self._media_encode, args=(ff, real, tmp, cached, name),
+                    threading.Thread(target=_mmod.encode, args=(ff, real, tmp, cached, name),
                                      daemon=True).start()
             # 503 (not 404) while an encode runs or no ffmpeg exists - the client polls patiently
             if not os.path.isfile(cached):
@@ -5551,39 +5035,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_stream(200, f, size,
                                   {"Content-Type": "video/webm", "Accept-Ranges": "bytes",
                                    "Cache-Control": "public, max-age=86400"})
-
-    def _media_encode(self, ff: str, real: str, tmp: str, cached: str, name: str) -> None:
-        """v3.0.0RC2: the actual encode, off the request thread - vp9 crf33 webm with opus audio
-        (the old -an video-only encode left the <video> element silent - webm+opus plays everywhere; -ac 2 downmixes 5.1 AC-3 sources, which libopus rejects with EINVAL/-22). The
-        .part.webm lock is dropped on every exit path; os.replace makes the result atomic."""
-        try:
-            with open(os.devnull, "wb") as devnull:
-                rc = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
-                                     "-i", real, "-c:v", "libvpx-vp9", "-crf", "33", "-b:v", "0",
-                                     "-row-mt", "1", "-deadline", "realtime", "-cpu-used", "8",
-                                     "-c:a", "libopus", "-b:a", "128k", "-ac", "2", "-f", "webm", tmp],
-                                    stdout=devnull, stderr=devnull, timeout=3600).returncode
-            if rc == 0 and os.path.getsize(tmp) > 0:
-                os.replace(tmp, cached)
-                log.info("media transcode ready: %s -> _cache/media/%s.webm", name, os.path.basename(name))
-            else:
-                log.warning("media transcode of %s failed (ffmpeg rc=%s) - card stays metadata + download", name, rc)
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-        except subprocess.TimeoutExpired:
-            log.warning("media transcode of %s timed out (3600s) - card stays metadata + download", name)
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        except Exception as e:
-            log.warning("media transcode of %s failed: %s: %s", name, type(e).__name__, str(e).strip()[:300])
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
 
     @staticmethod
     def _largest_ico_image_bytes(ico_path) -> bytes | None:
@@ -5741,26 +5192,10 @@ class Handler(BaseHTTPRequestHandler):
         if ext_low in ("fit", "fits"):   # v2.8rc2: uncompressed FITS through the stdlib reader above - zero install cost, no numpy, no astropy; compressed HDUs degrade to the same honest line as any unreadable file
             return _fits_rasterize(src, dst)
         im = None
-        if ext_low in RAW_EXTS:   # v2.8rc2: camera RAW needs libraw's demosaic math - rawpy wraps it, imported lazily under the SAME zero-dependency contract as Pillow (file_preview=0 imports nothing at all)
-            try:
-                import rawpy
-            except ImportError:
-                if not getattr(_pil_rasterize, "_rawpy_warned", False):   # one console note per process, never per render
-                    _pil_rasterize._rawpy_warned = True
-                    log.warning("RAW preview unavailable - rawpy missing from interpreter; pip install rawpy (libraw wrapper)")
-            else:
-                import io
-                with rawpy.imread(src) as rp:   # a corrupt/foreign container raises here -> the caller's except gives the named-reason 404 line, same contract as Image.open below
-                    try:                        # the camera's own JPEG preview rides inside every RAW file - near-zero decode cost, skips all demosaic math
-                        th = rp.extract_thumb()
-                        if th.format == rawpy.ThumbFormat.JPEG and len(th.data) > 512:
-                            im = Image.open(io.BytesIO(th.data))
-                        elif th.format == rawpy.ThumbFormat.BITMAP and th.data is not None:   # bitmap thumbs ship as plain RGB numpy arrays per the libraw contract
-                            im = Image.fromarray(th.data, "RGB")
-                    except Exception:
-                        pass                     # some bodies embed nothing usable -> the full decode below decides the card line
-                    if im is None:
-                        im = Image.fromarray(rp.postprocess(), "RGB")   # full pipeline - demosaic + white balance; slow on a big sensor but complete, cached forever after this one pass
+        if ext_low in RAW_EXTS:   # v3.0.0RC4: the rawpy (LibRaw) demosaic math moved out of the core into the tb_raw plugin - same contract: embedded JPEG/bitmap thumb first, full postprocess() as the fallback, None when the wheel is absent (the plain Pillow path below then raises the honest named-reason 404 line)
+            m = _plugin_map_get().get("." + ext_low)
+            if m is not None and hasattr(m, "rasterize"):
+                im = m.rasterize(src)
         if im is None:                           # non-RAW formats (and RAW when the wheel is absent) ride the plain Pillow path unchanged - UnidentifiedImageError raises into _pil_preview's named-reason log exactly as before
             im = Image.open(src)
         im.load()                                # force the full decode now (a PSD composite flattens here)
