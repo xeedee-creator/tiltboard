@@ -54,7 +54,7 @@
 
 <section id="install">
   <h2>Get started in ten seconds</h2>
-  <p><b>Windows:</b> download <code>tiltboard.exe</code> from the latest release, put it next to an optional <code>config.json</code> and double-click. A missing config is created with sensible defaults on first start; the board then answers at <code>http://localhost:8000</code>.</p>
+  <p><b>Windows:</b> download <code>tiltboard.exe</code> from the latest release, optionally add <code>plugins.zip</code> and <code>plugins_ffmpeg.zip</code> (full previews + media) and an optional <code>config.json</code> — all in the same folder — and double-click. The first start unpacks any plugin zip it finds and deletes it; a missing config is created with sensible defaults. The board then answers at <code>http://localhost:8000</code>.</p>
   <p><b>Any OS:</b> clone the repo (or grab a single <code>app.py</code>) and run it — Python 3.10+, zero dependencies. The full-preview extras (archives, Office documents, RAW, FITS, media) are two optional plugin packs — <code>plugins.zip</code> and <code>plugins_ffmpeg.zip</code> — drop them next to the app, the first start unpacks them into <code>_plugins/</code> and deletes the zips; without them the core board with its stdlib previews works exactly the same.</p>
 <pre>git clone https://github.com/xeedee-creator/tiltboard.git
 python tiltboard/app.py            # → http://localhost:8000</pre>

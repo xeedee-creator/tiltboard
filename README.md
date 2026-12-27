@@ -164,11 +164,15 @@ python app.py            # serves http://localhost:8000 per config.json
 
 ### 2. Standalone Windows x64 executable (no Python on target PC)
 
-Every GitHub Release (this one included) publishes a ready-to-run **tiltboard.exe** as a download asset - grab it from the Releases page and just run it:
+Every GitHub Release (this one included) publishes a ready-to-run **tiltboard.exe** as a download asset. Full-preview setup is three files in one folder - download, drop, run:
 
 ```
-tiltboard.exe            # same behaviour, finds its files next to itself
+1. tiltboard.exe              # the app itself
+2. plugins.zip                # optional - all format-preview libraries (archives, Office, RAW, FITS)
+3. plugins_ffmpeg.zip         # optional - bundled ffmpeg for video/audio transcode
 ```
+
+Double-click `tiltboard.exe` - on the first start it unpacks any plugin zip it finds next to itself into `_plugins/` and deletes the zip. That is it; no install, no manual unzipping. Without the zips the core board with its stdlib previews works exactly the same.
 
 to rebuild it yourself you need one-time build tooling on any Windows x64 machine with Python installed:
 
