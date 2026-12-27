@@ -91,7 +91,8 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 | HTML                              | sandboxed inline preview of the document                                                                            |
 | RTF                               | canvas rendering via rtfjs                                                                                          |
 | WMF                               | server-side rasterized to PNG (PowerShell GDI+), then shown                                                         |
-| `.ico` / `.exe` / `.dll` / `.icl` | PE VERSIONINFO facts line + first/biggest embedded icon, centered (2× only when it fits the card)                   |
+| `.ico` / `.exe` / `.dll` / `.icl` | PE VERSIONINFO facts line + biggest embedded icon (ICONDIR/.rsrc scan first), centered (2× only when it fits the card) |
+| E-mail `.eml`                     | pretty mail view - header block, html/plain body, attachment list (stdlib `email`, sandboxed iframe)                 |
 | `.zip` / `.tar`                   | file tree as `├─`/`└─` rows (max 20), stdlib zipfile/tarfile                                                        |
 | `.7z` / `.rar`                    | entry listing via lazy py7zr/rarfile import, DLL fallback                                                           |
 | `.cab` / `.iso`                   | entry tree via pinned `_libs/` libarchive DLL (ctypes)                                                              |
@@ -202,7 +203,7 @@ Both run modes also write an application log to **tiltboard.log** next to the ap
 | `pass_full_access` | password granting full access (post, delete, rate); empty/unset = no login anywhere                                        | auth off                         |
 | `pass_read_only`   | optional second password: read, download and rate only; posting/deleting is server-locked for its holders                  | ignored alone                    |
 | `rotation`         | card tilt switch - `0` = every card stays flat (zero angle) while its hover/post animations still run                      | `1`                              |
-| `file_preview`     | in-card content rendering switch - `0` = cards show only the download link, as before v2.4 (image previews unaffected)     | `1` (on by default)              |
+| `file_preview`     | in-card content rendering switch - `0` = no previews at all (incl. native images), only meta line + download link           | `1` (on by default)              |
 | `mediainfo`        | facts-line switch - `0` = no metadata line on media/picture/archive cards (duration, codec, resolution, EXIF, archive stats) | `1` (on by default)              |
 
 Out-of-range or non-numeric grid values fall back to the defaults (a warning is printed at startup). Pre-1.7.0 configs keep working: a legacy `max_tilts` key is read as `rows`.

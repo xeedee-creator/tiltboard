@@ -17,6 +17,7 @@ import logging
 import mimetypes
 import importlib  # v3.0.0RC3: plugin registry - lazy-imports tiltboard/_plugins/tb_*.py by extension
 import os
+import io
 import random
 import re
 import socket
@@ -26,7 +27,8 @@ import hashlib
 import hmac  # v2.1.0: signed tb_auth cookie (no session table)
 import threading  # v2.0.0: shared lock for every chat.txt write + the sync worker thread
 import email.policy
-from email.parser import BytesParser  # cgi module is gone on Python >= 3.13
+from email.parser import BytesParser  # cgi module is gone on Python >= 3.13 (upload form-data)
+import email  # v3.0.0RC6: .eml preview - lazy-imported inside _eml_listing only, never at boot
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -174,7 +176,7 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "3.0.0RC5"  # v3.0.0RC5: pymediainfo metadata line on picture cards + native media, filename download link under every picture
+VERSION = "3.0.0RC6"  # v3.0.0RC6: file_preview:0 kills all previews, .eml pretty mail view, ICL/PE/ico biggest-icon-first rendering
 #                  v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login
 #                  button upgrades them to a full session with pass_full_access;
@@ -226,6 +228,7 @@ PREVIEW_TYPES = {
     ".fit": "fits", ".fits": "fits",   # v2.8rc2: uncompressed astronomical FITS through our own ~50-line stdlib reader - zero install (no astropy, no numpy); compressed HDUs degrade honestly like any unreadable file
     ".dxf": "dxf",   # v2.8rc1: vendored dxf-viewer ESM bundle in libs/ (three.js included) - zero network, zero pip; .ai/.eps are deliberately NOT here - they are sniffed per file at card bake
     ".txt": "text", ".log": "text", ".csv": "text", ".ini": "text", ".conf": "text",   # plain-text family stays uncoloured by contract
+     ".eml": "eml",   # v3.0.0RC6: pretty mail view via the ?eml=1 route (sandboxed iframe, stdlib email only) - header block + html/plain body + attachment list
     ".c": "code", ".cc": "code", ".cpp": "code", ".cxx": "code", ".h": "code",   # v2.7RC6: Prism-highlighted source (renderCode) - .h rides the cpp grammar as its superset
     ".cs": "code", ".vb": "code", ".vbs": "code", ".bas": "code", ".java": "code", ".js": "code",
     ".json": "code", ".ps": "code", ".ps1": "code", ".py": "code", ".sql": "code",
@@ -762,6 +765,110 @@ def _plugin_listing(ext, real, name, full=False):
     except Exception as e:
         log.warning("%s plugin listing of %s failed: %s", ext, name, e)
         return "unreadable %s (%s) - download below" % (ext.lstrip("."), esc(e))
+
+# v3.0.0RC6: the iframe glue, extracted from the html ?preview=1 splice into one shared constant so the
+# eml doc (built whole, no splice) carries the SAME contract: user-select:none at the root, the tbSel class
+# mirror fed by the parent's postMessage, and the directionless tb-dbl mousedown detector (two presses <1s =
+# open/close the big card). v2.7RC1 preview anchoring lives here too: the card's half-scale viewport is a
+# fixed narrow width, so fixed-size centred documents (mail tables align=center at 700-750px, flex-centred
+# widget frames) would float in dead centring bands - the top-left-corner contract of every other small-card
+# preview instead says fill from x=0 and trim right. Anchoring lives INSIDE the wrapped copy only; plain
+# downloads keep raw centred bytes.
+_TB_FRAME_GLUE = (b"<style>*,::before,::after{user-select:none!important;-webkit-user-select:none!important}"
+                  b"html.tb-sel *,html.tb-sel ::before,html.tb-sel ::after{user-select:text!important;-webkit-user-select:text!important;cursor;text}"
+                  b"table[align='center']{margin-left:0!important;margin-right:auto!important}"
+                  b".viewport,[class*='viewport '],[class*=' viewport'],[class*='viewport$']{justify-content:flex-start!important}</style>"
+                  b"<script>(function(){var last=0;window.addEventListener('message',function(ev){try{if(!ev.data||typeof ev.data!=='object')return;"
+                  b"document.documentElement.classList.toggle('tb-sel',!!ev.data.tbSel)}catch(_){}});"
+                  b"document.addEventListener('mousedown',function(e){"
+                  b"try{if(document.documentElement.classList.contains('tb-sel'))return;if(e.button)return;"
+                  b"if(e.target&&e.target.closest&&e.target.closest("
+                  b"'video,audio'))return;}catch(_){}"
+                  b"e.preventDefault();var t=Date.now(),d=t-last;last=d<1000?0:t;"
+                  b"if(d<1000)try{parent.postMessage('tb-dbl','*')}catch(_){}},true);"
+                  b"document.addEventListener('mouseup',function(){try{if(document.documentElement.classList.contains('tb-sel'))return;var s=getSelection&&getSelection();"
+                  b"if(s)s.removeAllRanges()}catch(_){}},true)})()</script>")
+
+def _eml_listing(real: str, name: str, full: bool = False) -> bytes:
+    """v3.0.0RC6: a pretty .eml view as a COMPLETE html document for the sandboxed preview iframe.
+    Served by the ?eml=1 route (same iframe contract as the html preview: the doc carries the user-select/tbSel
+    glue itself, so dblclick-forward, tb-dbl open and the big-card selection switch all come free).
+
+    Zero new libraries - stdlib email only (lazy import inside this function, never at boot). Walk the MIME
+    tree: text/html part is preferred as body (raw, untouched - its own CSS is the mail's design), text/plain
+    is the fallback (escaped into <pre>); the header block (From/Subject/Date/To) is always rendered; attachments
+    list at the bottom like the archive listing's content. full=True lifts the 20-line text cap for the big card.
+    Parse failure degrades to the raw source in a <pre> - never a dead frame."""
+    import email
+    from email.header import decode_header, make_header
+
+    def dec(v):
+        try:
+            return str(make_header(decode_header(v or "")))
+        except Exception:
+            return v or ""
+
+    with open(real, "rb") as f:
+        raw = f.read()
+    try:
+        msg = email.message_from_bytes(raw[:16 * 1024 * 1024], policy=email.policy.default)
+    except Exception:
+        return (b"<!doctype html><meta charset=utf-8><body style=\"background:transparent;color:inherit\">"
+                b"<pre style=\"white-space:pre-wrap;word-break:break-all;margin:0;font:12px monospace\">"
+                + html.escape(raw[:200000].decode("utf-8", "replace")).encode("utf-8") + b"</pre>")
+
+    html_part, text_part, atts = None, None, []
+    for part in msg.walk():
+        ct = part.get_content_type()
+        if part.get_content_disposition() == "attachment" or part.get_filename():
+            atts.append((part.get_filename() or "(unnamed)", part.get_content_type(), len(part.get_payload(decode=True) or b"")))
+            continue
+        if ct == "multipart":
+            continue
+        if html_part is None and ct == "text/html":
+            html_part = part
+        elif text_part is None and ct == "text/plain":
+            text_part = part
+    if html_part is None and text_part is None:      # exotic part - take the first non-multipart leaf
+        for part in msg.walk():
+            if part.get_content_type() != "multipart":
+                text_part = part
+                break
+
+    hdr = "".join(
+        "<tr><td>%s</td><td>%s</td></tr>" % (html.escape(k), html.escape(dec(v)))
+        for k, v in (("From", msg.get("From")), ("To", msg.get("To")),
+                     ("Subject", msg.get("Subject")), ("Date", msg.get("Date"))) if v)
+
+    if html_part is not None:
+        body = html_part.get_content()
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", "replace")
+        body_html = body
+    else:
+        try:
+            txt = text_part.get_content() if text_part is not None else raw.decode("utf-8", "replace")
+        except Exception:
+            txt = raw.decode("utf-8", "replace")
+        if not full:
+            txt = "\n".join(txt.splitlines()[:20]) + "\u2026"
+        body_html = "<pre style=\"white-space:pre-wrap;word-break:break-word;margin:0;font:inherit\">%s</pre>" % html.escape(txt)
+
+    att_html = ""
+    if atts:
+        rows = "".join("<div style=\"padding:1px 0\">%s <span style=\"opacity:.55\">%s</span></div>"
+                       % (html.escape(fn), html.escape("%s, %s" % (ct, "%.1f KB" % (n / 1024.0) if n < 1024 * 1024 else "%.1f MB" % (n / 1048576.0))))
+                       for fn, ct, n in atts)
+        att_html = ("<div style=\"margin-top:14px;padding-top:8px;border-top:1px solid rgba(128,128,128,.4)\">"
+                    "<div style=\"opacity:.55;font-size:.72em;letter-spacing:.08em;text-transform:uppercase;margin-bottom:4px\">%s</div>%s</div>"
+                    % ("%d attachment%s" % (len(atts), "" if len(atts) == 1 else "s"), rows))
+
+    return (b"<!doctype html><html><head><meta charset=utf-8>" + _TB_FRAME_GLUE + b"</head>"
+            b"<body style=\"margin:0;background:transparent;color:inherit\">"
+            b"<table style=\"border-collapse:collapse;font-size:12px;margin-bottom:10px\">%s</table>"
+            b"<div style=\"font-size:13px;line-height:1.45;word-break:break-word\">%s%s</div></body></html>"
+            % (hdr.encode("utf-8"), body_html.encode("utf-8"), att_html.encode("utf-8")))
+
 
 def _office_text_listing(real: str, name: str, full: bool = False):
     """v2.7RC1 tier A: FORMATTED body text of a .pptx deck or ODF (.odt/.ods/.odp) document as an HTML fragment
@@ -1707,7 +1814,7 @@ def _new_post(text: str, attach: dict | None = None) -> dict:
         "color": random.randrange(NUM_COLORS),
     }
     if attach:
-        post["attach"] = attach  # {"url","name","is_image"} - see describe_attach()
+        post["attach"] = attach  # {"url","name","is_image","preview"} - see describe_attach()
     return post
 
 
@@ -1840,11 +1947,19 @@ def add_post(text: str, stored_name: str | None = None) -> None:
                   snippet, stored_name or "-", total, max(total, 1))
 
 
+def _mediainfo_supported(ext: str, name: str) -> bool:
+    """v3.0.0RC6: the ONE eligibility check for the ?mediainfo=1 facts line, shared by the
+    /files route and describe_attach() - a card's "meta" flag therefore always means the
+    route will answer it (empty text = no line; "mediainfo": 0 returns empty everywhere)."""
+    return (PREVIEW_TYPES.get(ext) in ("mediainfo", "media") or ext in PICTURE_EXTS
+            or PREVIEW_TYPES.get(ext) in ("archive", "exe", "ico", "wmf", "icl") or _is_archive_name(name))
+
+
 def describe_attach(local_path: str | None) -> dict | None:
     """Web-facing attachment metadata for a file inside the data folder.
 
-    Returns {"url", "name", "is_image"} or None when unusable; callers degrade
-    to plain text so a moved/removed data folder never breaks rendering.
+    Returns {"url", "name", "is_image", "preview", "meta"} or None when unusable;
+    callers degrade to plain text so a moved/removed data folder never breaks rendering.
     """
     if not local_path:
         return None
@@ -1871,8 +1986,12 @@ def describe_attach(local_path: str | None) -> dict | None:
             ptype = PREVIEW_TYPES.get(ext) or ("archive" if _is_archive_name(name) else None)  # v2.5: split volumes too
     else:
         ptype = None
+    # v3.0.0RC6: "file_preview": 0 now also suppresses native image previews - is_image flips to False
+    # here (the ONE place both the server renderer and the JS live-post re-render read), so pictures fall
+    # through to the plain download link exactly like every other previewed format. No JS change needed.
     return {"url": "/files/" + quote(name), "name": name,
-            "is_image": ext in IMAGE_EXTS, "preview": ptype}
+            "is_image": FILE_PREVIEW and ext in IMAGE_EXTS, "preview": ptype,
+            "meta": _mediainfo_supported(ext, name)}   # v3.0.0RC6: the facts line survives file_preview:0 (mediainfo:1) - both degraded render paths fetch ?mediainfo=1 for it
 
 
 # v1.16.2 - paperclip attachments ALWAYS upload chunk-by-chunk (see /upload/init,
@@ -2714,6 +2833,18 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
           slot.dataset.url = post.attach.url;           // same URL the server HTML uses
           div.appendChild(span);
           div.appendChild(slot);
+        } else if (post.attach.meta) {                 // v3.0.0RC6: no picture/preview but the facts route still answers - one meta line + download link
+          div.appendChild(span);
+          const mli2 = document.createElement("div");
+          mli2.className = "tb-media-meta";   // v3.0.0RC5: styling lives in the one shared CSS rule
+          mli2.dataset.metaUrl = post.attach.url;
+          div.appendChild(mli2);
+          window.tbFillMeta(mli2);
+          const a = document.createElement("a");
+          a.href = post.attach.url;
+          a.className = "download";
+          a.textContent = "\u{1F4C4} " + post.attach.name;
+          div.appendChild(a);
         } else {                                       // data file -> download link only
           const a = document.createElement("a");
           a.href = post.attach.url;
@@ -3264,7 +3395,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     }));
     /* v2.6rc3: the spliced html doc inside learns selection state ONLY through postMessage (opaque sandbox origin shares zero CSS/DOM) -
        re-send current state on load so a toggle made before its parse finished is never lost */
-    const selIframe = clone.querySelector('.preview-slot[data-type="html"] iframe');
+    const selIframe = clone.querySelector('.preview-slot[data-type="html"] iframe, .preview-slot[data-type="eml"] iframe');
     if (selIframe && !selIframe.__tbSelBound) { selIframe.__tbSelBound = true; selIframe.addEventListener("load", () => setSel(selOn)); }
     const r = src.getBoundingClientRect();             // rotated source rect is the honest visual origin
     const w = wrap.getBoundingClientRect();            // plain div: this IS the CSS inset box, no surprises possible
@@ -3405,7 +3536,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     const b = zoomed.selBtn;
     if (b) { b.classList.toggle("on", on);
       b.title = on ? "Text selection ON - drag or double-click anywhere on the card to select & copy; click for read-only mode" : "Text selection - click to allow selecting & copying any text on this card (dblclick stops closing it)"; }
-    const f = zoomed.clone.querySelector('.preview-slot[data-type="html"] iframe');
+    const f = zoomed.clone.querySelector('.preview-slot[data-type="html"] iframe, .preview-slot[data-type="eml"] iframe');
     if (f && f.contentWindow) { try { f.contentWindow.postMessage({ tbSel: on }, "*"); } catch (_) {} }   // spliced doc mirrors the flag onto <html>.tb-sel itself
   }
 
@@ -3916,6 +4047,13 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     f.src = slot.dataset.url + (slot.dataset.url.includes("?") ? "&" : "?") + "preview=1";
     slot.appendChild(f);
   }
+  function renderEml(slot) {                              // v3.0.0RC6: .eml = server-rendered complete html doc in the SAME iframe contract as html preview
+    var f = document.createElement("iframe");             // sandbox="allow-scripts"; the doc's own user-select/tbSel glue rides along (route injects it)
+    f.sandbox = "allow-scripts";
+    f.scrolling = "no";                                    // no inner scrollbars on small cards - same trim-only rule as text/html
+    f.src = slot.dataset.url + (slot.dataset.url.includes("?") ? "&" : "?") + "eml=1";
+    slot.appendChild(f);
+  }
   function renderMedia(slot) {                            // video / audio: native inline playback
     /* v2.4.x: the old test only matched names containing the literal word "video." - every other .mp4
        (e.g. my_movie.mp4) became an <audio> element and stayed silent; decide by real extension now.
@@ -4101,6 +4239,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "text") await renderText(slot);
       else if (t === "code") await renderCode(slot);   // v2.7RC6: Prism-highlighted source family
       else if (t === "html") renderIframe(slot);
+      else if (t === "eml") renderEml(slot);   // v3.0.0RC6: pretty mail view - same iframe contract, ?eml=1 route
       else if (t === "media") renderMedia(slot);
       else if (t === "mediainfo") await renderMediaInfo(slot);   // v3.0.0RC1 stage 2: browser-unplayable containers - metadata line, big card offers ffmpeg
       else if (t === "dxf") await renderDxf(slot);           // v2.8rc1: vendored dxf-viewer canvas drawing
@@ -4110,11 +4249,20 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       slot.textContent = "(preview unavailable - download below)";
     }
   }
+  function tbFillMeta(el) {   // v3.0.0RC6: one facts line fetch - empty text = no line, fail-soft; also used by the live-post re-render (window.tbFillMeta)
+    fetch(el.dataset.metaUrl + "?mediainfo=1")
+      .then(function (r) { return r.ok ? r.text() : ""; })
+      .then(function (t) { t = (t || "").trim(); if (t) el.textContent = t; })
+      .catch(function () {});
+  }
+  window.tbFillMeta = tbFillMeta;
   function boot() {
     for (var d = dxfLive.length - 1; d >= 0; d--) { try { dxfLive[d].viewer.Destroy(); } catch (_) {} }   // v2.8rc1: the board swap wiped every small-card canvas - free their WebGL contexts before re-rendering
     dxfLive.length = 0;
     var slots = document.querySelectorAll(".preview-slot");
     for (var i = 0; i < slots.length; i++) render(slots[i]);   // every card, no hover needed
+    var metas = document.querySelectorAll(".tb-media-meta[data-meta-url]");   // v3.0.0RC6: degraded (file_preview:0) cards - fill the facts line the server left empty
+    for (var j = 0; j < metas.length; j++) tbFillMeta(metas[j]);
   }
   // v2.6rc2: the zoom viewer re-renders canvas-based previews into its clone - expose exactly that, nothing more
   window.__tbZoomRender = { pdf: renderPdf, rtf: renderRtf, dxf: renderDxf };   // v2.8rc1: DXF re-renders full-size in the big card through the same canvas bridge
@@ -4384,7 +4532,10 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 /* v3.0.0RC5: the ONE metadata line style shared by every picture/media/raster card - same 10px rhythm and
    theme-inherited ink as the stage-2 container line (a <pre> in the slot), no per-renderer inline copies */
 .tb-media-meta { font-size: 10px; line-height: 1.5; margin: 0 0 2px;
+  max-width: 100%;   /* v3.0.0RC6: .tilt is a column flex with align-items:flex-start, so children size to CONTENT - without this cap the nowrap line just overflows the card and the ellipsis never engages */
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.preview-slot > .tb-media-meta { margin-bottom: 8px; }   /* v3.0.0RC6: slot-internal meta (media/raster/archive/GDI) only had the 2px margin, while tilt-level metas ride the flex gap:8px - one rhythm everywhere, a real gap before the content */
+.tb-zoom-wrap .tb-media-meta { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; }   /* v3.0.0RC6: big card shows the COMPLETE facts line - wrap instead of ellipsis */
 .preview-slot[data-type="archive"] pre { line-height: 1.2; }   /* v2.7RC8b: zero leading (1) made box-drawing glyphs draw slightly into their neighbours' rows - this font paints them ~taller than the em-box, so a touch of clearance is mandatory; +20% is exactly +2px/line at the 10px card mono and lands between the old broken-gutter 1.5 and the overlapping 1 (unitless keeps big cards proportionally identical); text/code previews still ride their own reading rhythm untouched */
 /* markdown / docx previews share one slightly smaller font and a bottom cap - right side is
    clipped by the slot's own overflow rule above */
@@ -4431,7 +4582,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 /* html files and media players fill the card width (gap from slot padding), capped vertically */
 .preview-slot iframe { width: 100%; height: 380px; border: none; display: block;
   overflow: hidden; }   /* v2.6rc2: html previews trim right+bottom exactly like pre - the zoom scope below re-enables scrolling */
-.preview-slot[data-type="html"] iframe { width: 200%; height: 760px; zoom: .5; }   /* v2.7RC1 small-card-only half-scale per his request (he later tried x.4 and explicitly reverted): declared box doubled, then zoomed back - the outer footprint stays exactly 100%x380px while the document inside renders at 50% in BOTH axes (proportional), showing a 2x-wide/2x-tall region trimmed right+bottom as before; big cards reset this below */
+.preview-slot[data-type="html"] iframe, .preview-slot[data-type="eml"] iframe { width: 200%; height: 760px; zoom: .5; }   /* v2.7RC1 small-card-only half-scale per his request (he later tried x.4 and explicitly reverted): declared box doubled, then zoomed back - the outer footprint stays exactly 100%x380px while the document inside renders at 50% in BOTH axes (proportional), showing a 2x-wide/2x-tall region trimmed right+bottom as before; big cards reset this below */
 .preview-slot video, .preview-slot audio { width: 100%; max-height: 320px;
   background: #000; border-radius: 4px; }
 /* v2.4.x: icon-type previews (.ico/.exe) centre the raster on both axes in the remaining
@@ -4506,7 +4657,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .preview-slot[data-type="office_text"] .offsep { opacity: .55; font-size: .72em; letter-spacing: .08em; text-transform: uppercase; margin: .9em 0 .4em; }   /* slide separator - no borders or backgrounds so dark/light themes both stay clean */
 .preview-slot[data-type="office_text"] .offmore { opacity: .55; font-size: .9em; margin-top: .6em; }   /* the honest row-count tail, same visual weight as archive's ellipsis line */
 .tb-zoom-wrap .preview-more { display: none; }            /* the CSS backstop no longer clips here */
-.tb-zoom-wrap .preview-slot[data-type="html"] iframe { width: 100%; height: calc(100vh - 96px); zoom: 1; overflow: auto; }   /* big card keeps full document scale + re-enables inner scrolling */
+.tb-zoom-wrap .preview-slot[data-type="html"] iframe, .tb-zoom-wrap .preview-slot[data-type="eml"] iframe { width: 100%; height: calc(100vh - 96px); zoom: 1; overflow: auto; }   /* big card keeps full document scale + re-enables inner scrolling */
 </style>
 <script>/* v2.1.x: last-resort pass - whatever ran earlier (IIFEs, poller, cache),
    the locked page must end up with only the login dialog + settings gear visible.
@@ -4819,7 +4970,13 @@ def render_posts(page: int = 1) -> str:
                          f'<a class="download" href="{html.escape(attach["url"])}">'
                          f'\U0001F4C4 {html.escape(attach["name"])}</a>')
             else:
-                extra = (f'<a class="download" href="{html.escape(attach["url"])}">'
+                # v3.0.0RC6: no picture/preview (file_preview:0) but the facts route still answers -
+                # one .tb-media-meta line above the download link; boot() fills [data-meta-url] via JS
+                # (plain fetch, no plugin import here, so previews-off stays zero-dependency).
+                meta_html = (f'<div class="tb-media-meta" data-meta-url="{html.escape(attach["url"])}"></div>'
+                             if attach.get("meta") else "")
+                extra = (f'{meta_html}'
+                         f'<a class="download" href="{html.escape(attach["url"])}">'
                          f'\U0001F4C4 {html.escape(attach["name"])}</a>')
         # v1.23.0: rating row, always visible (counts are shared content),
         # positioned just left of the delete cross - structure here, theme
@@ -5063,6 +5220,18 @@ class Handler(BaseHTTPRequestHandler):
             # Gate = PREVIEW_TYPES' archive extensions (.zip/.tar/.tgz/.gz/.7z/.rar/.cab/.iso/.msi) OR _is_archive_name() - the name check still catches
             # split-volume parts like .zip.001 whose bare extension is not in the map, so both classifications stay in sync.
             qs = parse_qs(parsed.query)
+            if name.lower().endswith(".eml") and qs.get("eml") == ["1"]:
+                # v3.0.0RC6: ?eml=1 = the pretty mail view (complete html doc for the sandboxed iframe) -
+                # header block + html/plain body + attachment list; &full=1 lifts the 20-line cap on the big card
+                try:
+                    eml_doc = _eml_listing(real, name, full=(qs.get("full") == ["1"]))
+                except Exception as e:
+                    log.warning("eml preview of %s failed: %s", name, e)
+                    eml_doc = (b"<!doctype html><meta charset=utf-8><body style=\"background:transparent;color:inherit\">"
+                               b"<pre style=\"white-space:pre-wrap;margin:0;font:12px monospace\">%s</pre>"
+                               % html.escape("eml preview failed (%s) - download below" % e).encode())
+                self._send(200, eml_doc, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"})
+                return
             if PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "office_text" and qs.get("office") == ["1"]:
                 # v2.7RC1 tier A: the preview slot loads a server-generated FORMATTED html fragment (span-level font size/
                 # bold/italic/color, slide separators), never raw binary; &full=1 lifts the 20-row card budget for the zoom view
@@ -5092,8 +5261,7 @@ class Handler(BaseHTTPRequestHandler):
             # v3.0.0RC5: archives answer it too - one facts line (file count, raw→stored + ratio, method) via
             # _archive_info_line, the same .tb-media-meta slot the pictures/media use; "" = no line.
             _extm = os.path.splitext(name)[1].lower()
-            if qs.get("mediainfo") == ["1"] and (PREVIEW_TYPES.get(_extm) in ("mediainfo", "media") or _extm in PICTURE_EXTS
-                                                 or PREVIEW_TYPES.get(_extm) in ("archive", "exe", "ico", "wmf", "icl") or _is_archive_name(name)):   # v3.0.0RC5c: icl rides the GDI-preview path too, so it must answer ?mediainfo=1 like its siblings
+            if qs.get("mediainfo") == ["1"] and _mediainfo_supported(_extm, name):   # v3.0.0RC6: one shared eligibility check (helper above describe_attach) - a card's "meta" flag always means this route answers; v3.0.0RC5c: icl rides the GDI-preview path too, so it must answer ?mediainfo=1 like its siblings
                 if not MEDIAINFO_ON:                  # v3.0.0RC5: "mediainfo": 0 -> empty line everywhere; the card JS drops empty text, so no strip is shown
                     self._send(200, b"", {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"})
                     return
@@ -5158,21 +5326,9 @@ class Handler(BaseHTTPRequestHandler):
                     # v2.6rc3: the big-card selection switch reaches this doc through the ONLY channel that crosses an opaque sandbox origin -
                     # parent posts {tbSel:boolean}, the glue mirrors it onto an <html> class (CSS flips user-select for every descendant), and while
                     # set BOTH event handlers go fully silent so native drag + dblclick-word selection work unimpeded; copies already loaded keep their old behaviour until reloaded.
-                    style = (b"<style>*,::before,::after{user-select:none!important;-webkit-user-select:none!important}"
-                             b"html.tb-sel *,html.tb-sel ::before,html.tb-sel ::after{user-select:text!important;-webkit-user-select:text!important;cursor;text}"
-                    # v2.7RC1 preview anchoring: the card's half-scale viewport is a fixed narrow width, so fixed-size centred documents (mail tables align=center at 700-750px, flex-centred widget frames) would float in dead centreing bands - the top-left-corner contract of every other small-card preview instead says fill from x=0 and trim right. Anchoring lives INSIDE this wrapped copy only; plain downloads keep raw centred bytes.
-                             b"table[align='center']{margin-left:0!important;margin-right:auto!important}"
-                             b".viewport,[class*='viewport '],[class*=' viewport'],[class*='viewport$']{justify-content:flex-start!important}</style>"
-                             b"<script>(function(){var last=0;window.addEventListener('message',function(ev){try{if(!ev.data||typeof ev.data!=='object')return;"
-                     b"document.documentElement.classList.toggle('tb-sel',!!ev.data.tbSel)}catch(_){}});"
-                     b"document.addEventListener('mousedown',function(e){"
-                     b"try{if(document.documentElement.classList.contains('tb-sel'))return;if(e.button)return;"
-                     b"if(e.target&&e.target.closest&&e.target.closest("
-                     b"'video,audio'))return;}catch(_){}"
-                     b"e.preventDefault();var t=Date.now(),d=t-last;last=d<1000?0:t;"
-                     b"if(d<1000)try{parent.postMessage('tb-dbl','*')}catch(_){}},true);"
-                     b"document.addEventListener('mouseup',function(){try{if(document.documentElement.classList.contains('tb-sel'))return;var s=getSelection&&getSelection();"
-                     b"if(s)s.removeAllRanges()}catch(_){}},true)})()</script>")
+                    # v3.0.0RC6: the glue (tbSel mirror + tb-dbl detector + anchoring) is one shared constant, _TB_FRAME_GLUE -
+                    # the same bytes the eml doc carries whole; only the encoding dance below is html-route specific.
+                    style = _TB_FRAME_GLUE
                     bom = 2 if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else 0
                     if bom:                                            # UTF-16 doc - ASCII patterns can never match its bytes, so the splice always lands right after its own BOM and the glue must speak UTF-16 too or it corrupts the first run of the document
                         style = style.decode("ascii").encode("utf-16-le" if raw[:2] == b"\xff\xfe" else "utf-16-be")   # no second BOM emitted - the file's stays at byte 0
@@ -5248,30 +5404,48 @@ class Handler(BaseHTTPRequestHandler):
         if not (os.path.isfile(cached) and os.path.getmtime(cached) >= os.path.getmtime(real)):
             try:
                 os.makedirs(cache_dir, exist_ok=True)
-                if ext == "exe":  # v3.0.0RC5: biggest embedded icon from raw .rsrc (PNG or DIB+mask) -
-                                  # GDI+'s ExtractAssociatedIcon only picks ONE (often a small 16/32px)
+                if ext == "exe":  # v3.0.0RC6: real .rsrc tree parse first (biggest RT_GROUP_ICON) -
+                                  # the raw byte scanner below only finds stray DIB blobs and can win with garbage
                     ok = False
-                    raw = self._wrap_ex_icon_blob(self._extract_first_ex_icon(real))
-                    if raw:
-                        with open(cached + ".raw", "wb") as f:
-                            f.write(raw)
-                        ok = self._gdi_rasterize(cached + ".raw", cached)
+                    png = self._pe_icon_png(real)
+                    if png:
+                        with open(cached, "wb") as f:
+                            f.write(png)
+                        ok = True
+                    if not ok:  # v3.0.0RC5: biggest embedded icon from raw .rsrc (PNG or DIB+mask)
+                        raw = self._wrap_ex_icon_blob(self._extract_first_ex_icon(real))
+                        if raw:
+                            with open(cached + ".raw", "wb") as f:
+                                f.write(raw)
+                            ok = self._gdi_rasterize(cached + ".raw", cached)
                     if not ok:  # extractor found nothing (stripped .rsrc) -> Explorer-style fallback
                         ok = self._gdi_rasterize(real, cached)
-                        if not ok:
-                            log.warning("exe preview of %s failed - no usable embedded icon", name)
-                elif ext == "ico":    # v2.4.x: multi-image / PNG-compressed icons can defeat GDI+
-                    if not self._gdi_rasterize(real, cached):
-                        embedded = self._largest_ico_image_bytes(real)
-                        if not embedded:
-                            log.warning("ico preview of %s failed: no embedded raster image", name)
-                        else:
-                            with open(cached + ".raw", "wb") as f:
-                                f.write(embedded)
-                            self._gdi_rasterize(cached + ".raw", cached)  # re-encode via memory stream
+                    if not ok:  # v3.0.0RC6: last resort - the shell's own icon (dll icons often live in the icon cache, not raw .rsrc bytes)
+                        blob = self._shell_icon_png(real)
+                        if blob:
+                            with open(cached, "wb") as f:
+                                f.write(blob)
+                            ok = True
+                    if not ok:
+                        log.warning("exe preview of %s failed - no usable embedded icon", name)
+                elif ext == "ico":    # v3.0.0RC6: scan ICONDIR for the biggest entry FIRST
+                                      # (GDI+ ExtractAssociatedIcon only returns the 16x16);
+                                      # _largest_ico_image_bytes returns PNG entries verbatim or
+                                      # re-packs the biggest DIB into a single-image ICONDIR
+                    embedded = self._largest_ico_image_bytes(real)
+                    if embedded:
+                        with open(cached + ".raw", "wb") as f:
+                            f.write(embedded)
+                        ok = self._gdi_rasterize(cached + ".raw", cached)
+                    else:  # no usable ICONDIR raster -> last resort, GDI+ FromFile on the file itself
+                        ok = self._gdi_rasterize(real, cached)
+                    if not ok:
+                        log.warning("ico preview of %s failed: no embedded raster image", name)
                 elif ext == "icl":   # v3.0.0RC5: MS Installer icon library (MS-CAB of DIBs) -
                                      # decompress, pick the biggest DIB, re-pack + rasterise like .ico
                     embedded = self._largest_icl_image_bytes(real)
+                    if embedded:
+                        embedded = self._wrap_ex_icon_blob(embedded)  # GDI+ needs ICONDIR, not a bare DIB
                     if not embedded:
                         log.warning("icl preview of %s failed: no embedded DIB image", name)
                     else:
@@ -5421,8 +5595,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with open(icl_path, "rb") as f:
                 data = f.read()
-            if len(data) < 40 or data[:4] != b"MSCF":
+            if len(data) < 40:
                 return None
+            blob = bytearray()
+            if data[:4] != b"MSCF":
+                # v3.0.0RC6: not a real MSCF CAB - a GUID + 36KB wrapper container whose DIBs
+                # sit raw in the file (record table at 36864, 0x80000000 last-chunk flags).
+                # Skip the CAB walk entirely and DIB-scan the raw bytes instead.
+                blob = bytearray(data)
+                return Handler._icl_pick_largest_dib(blob)
             cb_cab, coff_files = struct.unpack_from("<II", data, 8)
             if coff_files + 4 > len(data):
                 return None
@@ -5463,30 +5644,36 @@ class Handler(BaseHTTPRequestHandler):
                     if not (c_comp & 0x80000000):
                         break                              # last chunk of the folder (no continuation bit)
                     i = c_off + c_comp
-            # scan the joined stream for classic BITMAPINFOHEADER DIBs - same rules as the .rsrc walk
-            best, best_px = None, -1
-            pos = blob.find(b"\x28\x00\x00\x00")
-            while pos >= 0:
-                if len(blob) < pos + 40:
-                    break
-                w_, h_ = struct.unpack_from("<ii", blob, pos + 4)
-                planes_, bpp_ = struct.unpack_from("<HH", blob, pos + 12)
-                comp_, _nrchans = struct.unpack_from("<II", blob, pos + 16)
-                if (planes_ == 1 and bpp_ in (32, 24) and comp_ == 0
-                        and 0 < w_ <= 512 and abs(h_) <= 512):
-                    rowbytes = ((w_ * bpp_ + 31) // 32) * 4
-                    end = pos + 40 + rowbytes * abs(h_) + (((w_ + 31) // 32) * 4) * abs(h_)  # pixels + AND mask
-                    if end <= len(blob):
-                        px_ = w_ * abs(h_)
-                        if px_ > best_px:
-                            best, best_px = bytes(blob[pos:end]), px_
-                pos = blob.find(b"\x28\x00\x00\x00", pos + 4)
-            if best is None:
-                log.debug("icl: no DIB image inside %s", os.path.basename(icl_path))
-            return best
+            return Handler._icl_pick_largest_dib(blob)
         except Exception as e:
             log.debug("icl extract failed for %s: %s", os.path.basename(icl_path), e)
             return None
+
+    @staticmethod
+    def _icl_pick_largest_dib(blob) -> bytes | None:
+        """v3.0.0RC6: scan a byte stream for classic BITMAPINFOHEADER DIBs (same rules as the
+        .rsrc / MSCF-icl walk), keep the largest by pixel count, first-on-tie."""
+        import struct
+        best, best_px = None, -1
+        pos = blob.find(b"\x28\x00\x00\x00")
+        while pos >= 0:
+            if len(blob) < pos + 40:
+                break
+            w_, h_ = struct.unpack_from("<ii", blob, pos + 4)
+            planes_, bpp_ = struct.unpack_from("<HH", blob, pos + 12)
+            comp_, _nrchans = struct.unpack_from("<II", blob, pos + 16)
+            if (planes_ == 1 and bpp_ in (4, 8, 24, 32) and comp_ == 0
+                    and 0 < w_ <= 512 and abs(h_) <= 512):
+                rowbytes = ((w_ * bpp_ + 31) // 32) * 4
+                end = pos + 40 + rowbytes * abs(h_) + (((w_ + 31) // 32) * 4) * abs(h_)  # pixels + AND mask
+                if end <= len(blob):
+                    px_ = w_ * abs(h_)
+                    if px_ > best_px:
+                        best, best_px = bytes(blob[pos:end]), px_
+            pos = blob.find(b"\x28\x00\x00\x00", pos + 4)
+        if best is None:
+            log.debug("icl: no DIB image inside container")
+        return best
 
     @staticmethod
     def _gdi_rasterize(src: str, dst: str) -> bool:
@@ -5615,6 +5802,247 @@ class Handler(BaseHTTPRequestHandler):
         rgb.save(dst, "PNG")
         return True
 
+
+    @staticmethod
+    def _pe_icon_png(path: str) -> bytes | None:
+        """v3.0.0RC6: biggest RT_GROUP_ICON of a PE file as PNG, parsed straight from .rsrc.
+
+        ExtractIconExW only returns a dll's own icons for system-located/trusted files, so the
+        resource directory is walked here (pure struct): collect RT_ICON blobs, take the biggest
+        entry of the biggest icon group, rebuild a full ICONFILE and hand it to
+        CreateIconFromResourceEx (handles both PNG-compressed and classic DIB icons). The HICON
+        is rasterized with the same off-screen DC trick as the shell path. Fail-soft: None on
+        anything odd and the caller keeps its ExtractIconExW / SHGetFileInfo fallbacks."""
+        import struct
+        import ctypes
+        from ctypes import wintypes
+        try:
+            from PIL import Image
+        except ImportError:
+            return None
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            if data[:2] != b"MZ":
+                return None
+            pe = struct.unpack_from("<I", data, 0x3C)[0]
+            if data[pe:pe + 4] != b"PE\x00\x00":
+                return None
+            nsec = struct.unpack_from("<H", data, pe + 6)[0]
+            optlen = struct.unpack_from("<H", data, pe + 20)[0]
+            rsrc = None
+            for i in range(nsec):
+                o = pe + 24 + optlen + i * 40
+                if data[o:o + 8].rstrip(b"\x00").lower() == b".rsrc":
+                    _, _, rsz, rptr = struct.unpack_from("<IIII", data, o + 8)
+                    rsrc = data[rptr:rptr + rsz]
+                    break
+            if not rsrc or len(rsrc) < 24:
+                return None
+            # level 1: types - 3 = RT_ICON, 14 = RT_GROUP_ICON
+            # directory header: Name/Value/ID (12 bytes) + counts at +12/+14, entries at +16
+            nnames = struct.unpack_from("<H", rsrc, 12)[0]
+            nids = struct.unpack_from("<H", rsrc, 14)[0]
+            icons, groups = {}, []
+            for k in range(nnames + nids):
+                eo = 16 + k * 8
+                nameoff, toff = struct.unpack_from("<II", rsrc, eo)
+                if nameoff & 0x80000000:
+                    continue                      # named type (string) - not needed
+                tid = nameoff
+                if tid not in (3, 14):
+                    continue
+                soff = toff & 0x7FFFFFFF          # always a subdirectory at level 1
+                c2 = struct.unpack_from("<H", rsrc, soff + 12)[0] + struct.unpack_from("<H", rsrc, soff + 14)[0]
+                for j in range(c2):
+                    idoff, doff = struct.unpack_from("<II", rsrc, soff + 16 + j * 8)
+                    if doff & 0x80000000:
+                        continue                  # icon subdirectory - rare, skip
+                    rid = idoff if not (idoff & 0x80000000) else -struct.unpack_from("<H", rsrc, idoff)[0]
+                    doff &= 0x7FFFFFFF
+                    dsz = struct.unpack_from("<I", rsrc, doff + 4)[0]
+                    if tid == 3:
+                        icons[rid] = rsrc[doff:doff + dsz]
+                    else:
+                        groups.append(rsrc[doff:doff + dsz])
+            if not icons or not groups:
+                return None
+            # biggest entry (width*height) of the biggest group; RT_ICON 0 is the 256px one
+            best = None
+            for g in groups:
+                if len(g) < 20:
+                    continue
+                cnt = struct.unpack_from("<H", g, 4)[0]
+                for j in range(cnt):
+                    eo = 6 + j * 14
+                    if len(g) < eo + 14:
+                        break
+                    bw, bh, _, _, _, bpp, bytes_in_res, icon_id = struct.unpack("<BBBBHHHIH", g[eo:eo + 14])
+                    w_, h_ = bw or 256, bh or 256
+                    blob = icons.get(icon_id)
+                    if blob is None:               # negative id = named RT_ICON - skip
+                        continue
+                    if best is None or w_ * h_ > best[0] * best[1]:
+                        best = (w_, h_, bpp, bytes_in_res, icon_id, blob)
+            if best is None:
+                return None
+            w_, h_, bpp, bytes_in_res, icon_id, blob = best
+            if len(blob) < bytes_in_res:
+                return None
+            # ICONFILE = ICONDIR(6) + ICONDIRENTRY(16) + image bytes - CreateIconFromResourceEx
+            # wants exactly that, and takes PNG-compressed RT_ICON blobs as-is (bPng flag).
+            entry = struct.pack("<BBBBHHHIH", w_ if w_ < 256 else 0, h_ if h_ < 256 else 0,
+                                0, 0, 1, bpp, bytes_in_res, icon_id)
+            iconfile = struct.pack("<HHH", 0, 1, 1) + entry + blob[:bytes_in_res]
+            user32 = ctypes.windll.user32
+            user32.CreateIconFromResourceEx.restype = wintypes.HICON
+            user32.CreateIconFromResourceEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                                        wintypes.BOOL, ctypes.c_uint32,
+                                                        ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32]
+            user32.CreateIconFromResourceEx.argtypes[0] = ctypes.c_char_p
+            hicon = user32.CreateIconFromResourceEx(iconfile, len(iconfile), True, 0, 0, 0, 0x00000002)  # LR_DEFAULTSIZE
+            if not hicon:
+                return None
+            size = max(32, min(256, max(w_, h_)))
+            screen = ctypes.windll.gdi32.CreateCompatibleDC(None)
+            bmp = ctypes.windll.gdi32.CreateCompatibleBitmap(screen, size, size)
+            old = ctypes.windll.gdi32.SelectObject(screen, bmp)
+            ctypes.windll.user32.DrawIconEx(screen, 0, 0, hicon, size, size, 0, None, 0x0003)  # DI_NORMAL
+            bi = ctypes.c_ubyte * 40               # BITMAPINFOHEADER: size,w,h,planes,bpp,comp,..
+            struct.pack_into("<IiiHHIIiiII", bi, 0, 40, size, -size, 1, 32, 0, 0, 0, 0, 0, 0)
+            buf = (ctypes.c_ubyte * (size * size * 4))()
+            ctypes.windll.gdi32.GetDIBits(screen, bmp, 0, size, buf, ctypes.cast(bi, ctypes.c_void_p), 0)
+            ctypes.windll.gdi32.SelectObject(screen, old)
+            ctypes.windll.gdi32.DeleteObject(bmp)
+            ctypes.windll.gdi32.DeleteDC(screen)
+            user32.DestroyIcon(hicon)
+            img = Image.frombuffer("RGBA", (size, size), bytes(buf), "raw", "BGRA", 0, 1)
+            if not img.getbbox():
+                return None
+            out = io.BytesIO()
+            img.convert("RGB").save(out, format="PNG")
+            log.debug("pe icon: %s -> %dx%d (%d group(s)) png", os.path.basename(path), w_, h_, len(groups))
+            return out.getvalue()
+        except Exception as e:
+            log.debug("pe icon parse failed for %s: %s", os.path.basename(path), e)
+            return None
+
+    @staticmethod
+    def _shell_icon_png(path: str) -> bytes | None:
+        """v3.0.0RC6: the shell's own icon for a file, as PNG bytes.
+
+        DLL icons often live in the Windows icon cache instead of raw-scannable .rsrc
+        bytes, so the raw extractor and GDI+ both reject them - but Explorer still shows
+        them. SHGetFileInfo asks the shell itself, then the HICON is rasterized to a
+        32bpp DIB and re-encoded with Pillow (already the optional preview lib - no
+        Pillow = None, card stays download-only). ctypes only, no new dependencies."""
+        import ctypes
+        from ctypes import wintypes
+        try:
+            from PIL import Image
+        except ImportError:
+            log.debug("shell icon: Pillow missing - cannot encode HICON")
+            return None
+        try:
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
+                            ("biHeight", ctypes.c_long), ("biPlanes", ctypes.c_ushort),
+                            ("biBitCount", ctypes.c_ushort), ("biCompression", wintypes.DWORD),
+                            ("biSizeImage", wintypes.DWORD), ("biXPels", ctypes.c_long),
+                            ("biYPels", ctypes.c_long), ("biClrUsed", wintypes.DWORD),
+                            ("biClrImportant", wintypes.DWORD)]
+
+            def rasterize(hicon, size=256):
+                """Draw a HICON into an off-screen 32bpp DIB - DrawIconEx picks the best
+                embedded resolution (incl. 256px PNG-compressed variants) and scales it."""
+                screen = ctypes.windll.gdi32.CreateCompatibleDC(None)
+                bmp = ctypes.windll.gdi32.CreateCompatibleBitmap(screen, size, size)
+                old = ctypes.windll.gdi32.SelectObject(screen, bmp)
+                ctypes.windll.user32.DrawIconEx(screen, 0, 0, hicon, size, size, 0, None, 0x0003)  # DI_NORMAL
+                bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), size, -size, 1, 32, 0, 0, 0, 0, 0, 0)
+                buf = (ctypes.c_ubyte * (size * size * 4))()
+                ctypes.windll.gdi32.GetDIBits(screen, bmp, 0, size, buf, ctypes.byref(bi), 0)
+                ctypes.windll.gdi32.SelectObject(screen, old)
+                ctypes.windll.gdi32.DeleteObject(bmp)
+                ctypes.windll.gdi32.DeleteDC(screen)
+                img = Image.frombuffer("RGBA", (size, size), bytes(buf), "raw", "BGRA", 0, 1)
+                if not img.getbbox():        # fully transparent - nothing drawn
+                    return None
+                return img
+
+            # 0) direct PE resource parse - ExtractIconExW only returns a dll's own icons
+            #    for system-located/trusted files (a data-dir copy of shell32.dll reports 0
+            #    while the System32 original reports 335), so walk .rsrc ourselves first
+            own = self._pe_icon_png(path)
+            if own is not None:
+                return own
+
+            # 1) the file's OWN embedded icons (ExtractIconExW reads the icon group in .rsrc;
+            #    SHGetFileInfo alone would only give the generic file-type icon for dlls)
+            count = ctypes.windll.shell32.ExtractIconExW(ctypes.c_wchar_p(path), -1, None, None, 0)
+            if count and count > 0:
+                icons = (wintypes.HICON * count)()
+                if ctypes.windll.shell32.ExtractIconExW(ctypes.c_wchar_p(path), 0, icons, None, count) > 0:
+                    best = None
+                    for hicon in icons:
+                        if not hicon:
+                            continue
+                        img = rasterize(hicon)
+                        ctypes.windll.user32.DestroyIcon(hicon)
+                        if img:
+                            best = img       # last one wins - big sizes come later in the group
+                    if best is not None:
+                        out = io.BytesIO()
+                        best.convert("RGB").save(out, format="PNG")
+                        log.debug("shell icon: %s -> own icon (of %d), png", os.path.basename(path), count)
+                        return out.getvalue()
+
+            # 2) fallback: the icon the shell shows for this file (generic type icon)
+            class SHFILEINFO(ctypes.Structure):
+                _fields_ = [("hIcon", wintypes.HICON), ("iIcon", wintypes.UINT),
+                            ("dwAttributes", wintypes.DWORD),
+                            ("szDisplayName", wintypes.WCHAR * 260),
+                            ("szTypeName", wintypes.WCHAR * 80)]
+
+            class BITMAP(ctypes.Structure):
+                _fields_ = [("bmType", ctypes.c_short), ("bmWidth", ctypes.c_long),
+                            ("bmHeight", ctypes.c_long), ("bmWidthBytes", ctypes.c_long),
+                            ("bmPlanes", ctypes.c_ushort), ("bmBitsPixel", ctypes.c_ushort),
+                            ("bmBits", ctypes.c_void_p)]
+
+            class ICONINFO(ctypes.Structure):
+                _fields_ = [("fIcon", wintypes.BOOL), ("xHotspot", wintypes.DWORD),
+                            ("yHotspot", wintypes.DWORD), ("hbmMask", wintypes.HBITMAP),
+                            ("hbmColor", wintypes.HBITMAP)]
+
+            shi = SHFILEINFO()
+            got = ctypes.windll.shell32.SHGetFileInfoW(ctypes.c_wchar_p(path), 0, ctypes.byref(shi),
+                                                       ctypes.sizeof(shi), 0x00000100)  # SHGFI_ICON -> Explorer's icon for this file
+            if not got or not shi.hIcon:
+                return None
+            ii = ICONINFO()
+            ctypes.windll.user32.GetIconInfo(shi.hIcon, ctypes.byref(ii))
+            bmp = BITMAP()
+            ctypes.windll.gdi32.GetObjectW(ii.hbmColor or ii.hbmMask, ctypes.sizeof(bmp), ctypes.byref(bmp))
+            w_, h_ = bmp.bmWidth, bmp.bmHeight
+            if w_ < 2 or h_ < 2 or w_ > 512 or h_ > 512:   # sanity - shell icons top out at 256px
+                ctypes.windll.user32.DestroyIcon(shi.hIcon)
+                return None
+            img = rasterize(shi.hIcon, size=max(32, min(256, max(w_, h_))))
+            ctypes.windll.user32.DestroyIcon(shi.hIcon)
+            if ii.hbmMask:
+                ctypes.windll.gdi32.DeleteObject(ii.hbmMask)
+            if ii.hbmColor:
+                ctypes.windll.gdi32.DeleteObject(ii.hbmColor)
+            if img is None:
+                return None
+            out = io.BytesIO()
+            img.save(out, format="PNG")
+            log.debug("shell icon: %s -> %dx%d png", os.path.basename(path), w_, h_)
+            return out.getvalue()
+        except Exception as e:   # non-Windows / odd shell state - fail soft, download link still works
+            log.debug("shell icon extract failed for %s: %s", os.path.basename(path), e)
+            return None
 
     @staticmethod
     def _extract_first_ex_icon(exe_path) -> bytes | None:

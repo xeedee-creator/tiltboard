@@ -2,6 +2,20 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0RC6] - 2026-12-27
+
+The preview-hygiene RC — `file_preview: 0` finally means *no previews at all*, `.eml` mail gets a pretty rendered view, and every icon-bearing format (exe/dll/ico/icl) now shows the **biggest** embedded icon instead of whatever the first extractor happened to return.
+
+### Added
+- **`.eml` mail preview** — stdlib `email` (lazy-imported, zero deps) renders a pretty mail document in the sandboxed iframe: header block (From/To/Date/Subject with decoded MIME words), html or plain body, attachment list. Honours the same preview contract as every other format (small card + big card, selection button, download link).
+- **Non-CAB `.icl` containers** — icon libraries that are not real MS-CABs (GUID + wrapper, DIBs raw in the file) are DIB-scanned directly instead of failing with "no embedded DIB image".
+
+### Changed
+- **`file_preview: 0` is total** — native inline images (png/jpg/gif/svg/…) no longer render either; only the meta line (when `mediainfo: 1`) and the download link remain. The meta line truncates with `…` before overflowing the small card, full text on the big card.
+- **Uniform empty line** — the gap between the metadata line and the content is now identical on every format.
+- **exe/dll icon pipeline reordered** — the real PE `.rsrc` tree parse (`_pe_icon_png`, biggest `RT_GROUP_ICON`) runs FIRST, then the raw byte scanner, then GDI+ rasterise, then `_shell_icon_png` (ExtractIconExW/SHGetFileInfo) as last resort. Fixes the raw scanner's false-positive DIB winning over the accurate parse (real System32 shell32.dll → 80×160).
+- **ico biggest-entry-first** — the `.ico` branch scans the ICONDIR for the biggest entry before touching GDI+; PNG-compressed entries are served verbatim, DIB entries re-packed into a single-image ICONDIR. GDI+ `ExtractAssociatedIcon` (which only ever returns 16×16) is now last resort. Verified: a 9-entry 256×256-max `.ico` renders 256×256 instead of 16×16.
+
 ## [3.0.0RC5] - 2026-12-27
 
 The metadata RC — every picture, media, archive and exe/dll card now carries one info line between the username and the content, and pictures finally get the filename download link like every other format.
