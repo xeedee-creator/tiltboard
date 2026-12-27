@@ -2,6 +2,17 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0RC3] - 2026-12-27
+
+Plugin architecture RC — the first step of the compact-core plan from `PLUGIN_IDEAS.md`: preview code for heavy-lib formats moves out of `app.py` into `tiltboard/_plugins/tb_*.py` modules. The core keeps the zero-dependency contract; libraries stay host-installed and are lazy-imported *inside* the plugin, so nothing extra loads at startup.
+
+### Added
+- **Plugin registry in the core** — `PLUGIN_DIR = <app>/_plugins`; on the first preview request the core scans `tb_*.py`, imports them, and maps each module's `SUPPORTS = [".ext", …]` list to its `listing(real, name, full=False)`. A missing plugin or a plugin-side explosion degrades to one honest card line + one console warning, same shape as every other listing failure.
+- **`tb_pptx.py` — first extracted plugin** — the whole PowerPoint renderer (positioned slide boxes, proportional cqw spans, small-card-first-slide + tail, full-card all-slides) moved from the core's `_office_text_listing` into `_plugins/tb_pptx.py` (~285 lines, stdlib-only imports; `python-pptx` is imported lazily inside `listing()`). Identical output contract — verified byte-for-byte via `?office=1` and `?office=1&full=1`.
+
+### Changed
+- **`file_preview: 1` is now the default** even for the core build — native stdlib previews are on out of the box; users can switch them off. Formats that need heavy libs live in plugins and simply stay inert when the plugin folder or the lib is absent.
+
 ## [3.0.0RC2] - 2026-12-26
 
 Media-pipeline hardening RC on top of RC1 — no new formats, everything about making the transcode path robust and the playback feel continuous.
