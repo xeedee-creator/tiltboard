@@ -176,7 +176,8 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "3.0.0RC7"  # v3.0.0RC7: richer Prism token palette - constant hues (red/violet/teal/amber) ink-blended per theme on top of the accent/ink contract;
+VERSION = "3.0.0"  # v3.0.0: wide-format release - media preview + transcode, plugin architecture (tb_*), metadata lines, .eml, highlight palette
+#                  v3.0.0RC7: richer Prism token palette - constant hues (red/violet/teal/amber) ink-blended per theme on top of the accent/ink contract;
 #                  v3.0.0RC6: file_preview:0 kills all previews, .eml pretty mail view, ICL/PE/ico biggest-icon-first rendering
 #                  v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login

@@ -2,6 +2,22 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-27
+
+The wide-format release. Seven RCs in one day, one arc: **video/audio preview**, a **plugin architecture** that keeps the core zero-dependency, **metadata lines** on every informative format, **`.eml` mail**, and a **richer highlight palette**. The compact bulletin board of 2.x is now a full-preview board — without ever losing its zero-dependency contract: every heavy lib is lazy-imported, every missing lib or plugin degrades to one honest card line, and `"file_preview": 0` still silences everything.
+
+### The 3.0.0 arc
+- **RC1–RC2 — media.** Native `<video>`/`<audio>` previews (mp4, webm, m4v, mov, mp3, wav, ogg, flac, …) with honest degradation; `pymediainfo` facts line for the rest (avi, mkv, wma, mpg); ffmpeg webm transcode pipeline (threaded, `.part` + 503 polling, HTTP Range 206 seeking, audio downmix, auth-park self-heal, big-card time carry-over from the small card).
+- **RC3–RC4 — plugins.** `_plugins/tb_*.py` registry (`SUPPORTS` + `listing`), all heavy-lib renderers extracted from the core (tb_7z, tb_rar, tb_libarchive, tb_pptx, tb_raw, tb_fits, tb_media + shared `archive_core`); `plugins.zip` (32.1 MB, all deps + libarchive DLL + licenses) and `plugins_ffmpeg.zip` (38.6 MB, gyan ffmpeg.exe) ship as drop-in packs; `file_preview: 1` becomes the default.
+- **RC5 — metadata.** One facts line between username and content on pictures (EXIF), native media, archives (files | ratio | method) and exe/dll (VERSIONINFO); `mediainfo` config switch; filename download link on picture cards; 2× icon rule.
+- **RC6 — hygiene.** `file_preview: 0` is total (native images included, meta line ellipsized at card edge); `.eml` pretty mail view (stdlib `email`, zero deps); non-CAB `.icl` DIB-scan; exe/dll/ico icon pipelines reordered biggest-icon-first.
+- **RC7 — polish.** Six-token `color-mix` highlight palette readable on every theme; `.eml` 20px font + full content on the big card; attach button 16 → 19px.
+
+### Notes
+- **Versions 2.9.0 (fork)** stays as the frozen astrophotographer edition with the full FITS parameter set; 3.0.0 keeps only the tuned base FIT(S) workflow — no config knobs needed.
+- **Distribution:** tiny core (source or exe, native previews only) + optional plugin packs; `plugins.json` is the source-route manifest (links, no redistribution).
+- The full RC-by-RC detail is in the blocks below.
+
 ## [3.0.0RC7] - 2026-12-27
 
 The highlight-polish RC — a richer syntax-highlight palette on every code-ish format, `.eml` readability fixes, and a more visible attach button.
