@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tiltboard — File share, chat &amp; bulletin board on one page</title>
-<meta name="description" content="Tiltboard is a self-hosted file sharing, chat and bulletin board in a single page: drag & drop uploads of multi-GB files, card ratings, nine visual themes, optional full/read-only login passwords and two-server repository synchronisation. No database — all history lives in one text file.">
-<meta name="keywords" content="file sharing, chat, bulletin board, self-hosted, no database, python http server, drag and drop upload, big files, windows exe, image share, team collaboration, sync mirror">
+<meta name="description" content="Tiltboard is a self-hosted file sharing, chat and bulletin board in a single page: every file format previews itself right on the card — documents, spreadsheets, archives, code, images, RAW, FITS, video and audio — no external viewer needed. Plus multi-GB uploads, ratings, nine themes, optional login and two-server sync. Portable .exe, zero install, no database — all history lives in one text file.">
+<meta name="keywords" content="file sharing, chat, bulletin board, self-hosted, no database, python http server, drag and drop upload, big files, windows exe, image share, team collaboration, sync mirror, file preview, archive viewer, portable app">
 <link rel="canonical" href="https://xeedee-creator.github.io/tiltboard/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Tiltboard — File share, chat &amp; bulletin board on one page">
-<meta property="og:description" content="Self-hosted file sharing + chat + bulletin board with big-file uploads, ratings and server sync. No database — just one text file. Download the .exe or run app.py.">
+<meta property="og:description" content="Self-hosted file sharing + chat + bulletin board where every file format previews itself on the card. Portable .exe, zero install, no database — just one text file. Download or run app.py.">
 <meta property="og:url" content="https://xeedee-creator.github.io/tiltboard/">
 <meta property="og:image" content="https://xeedee-creator.github.io/tiltboard/screenshots/app_sample01.jpg">
 <meta name="twitter:card" content="summary_large_image">
@@ -45,7 +45,7 @@
 
 <header>
   <h1>Tilt<span class="board">board</span></h1>
-  <p class="tagline">A file share, a chat and a bulletin board on one page — no login needed by default, no database. Just one text file.</p>
+  <p class="tagline">A file share, a chat and a bulletin board on one page — and every file format previews itself, right on the card. No login needed by default, no database. Just one text file.</p>
   <div class="cta">
     <a class="btn" href="https://github.com/xeedee-creator/tiltboard/releases/latest">Download tiltboard.exe</a>
     <a class="btn alt" href="https://github.com/xeedee-creator/tiltboard">GitHub repository</a>
@@ -55,7 +55,7 @@
 <section id="install">
   <h2>Get started in ten seconds</h2>
   <p><b>Windows:</b> download <code>tiltboard.exe</code> from the latest release, put it next to an optional <code>config.json</code> and double-click. A missing config is created with sensible defaults on first start; the board then answers at <code>http://localhost:8000</code>.</p>
-  <p><b>Any OS:</b> clone the repo (or grab a single <code>app.py</code>) and run it — Python 3.9+, zero dependencies.</p>
+  <p><b>Any OS:</b> clone the repo (or grab a single <code>app.py</code>) and run it — Python 3.10+, zero dependencies. The full-preview extras (archives, Office documents, RAW, FITS, media) are two optional plugin packs — <code>plugins.zip</code> and <code>plugins_ffmpeg.zip</code> — unpacked once into <code>_plugins/</code>; without them the core board with its stdlib previews works exactly the same.</p>
 <pre>git clone https://github.com/xeedee-creator/tiltboard.git
 python tiltboard/app.py            # → http://localhost:8000</pre>
   <p>Open the page from any computer on your network (the LAN address is printed at startup), post, attach files, done.</p>
@@ -72,7 +72,7 @@ python tiltboard/app.py            # → http://localhost:8000</pre>
 
 <section id="features">
   <h2>Why teams keep it around</h2>
-  <ul class="grid">
+    <li><b>Every format previews itself (v3.0)</b>PDFs, Word/Excel/PowerPoint, ODF documents, RTF, Markdown, HTML, e-mail, archives (zip/7z/rar/cab/iso/msi), source code with syntax highlighting, images, camera RAW, FITS astro frames, video and audio — all rendered <i>on the card</i>, no external viewer or extra software. Double-click any card for a big window with the format's <i>complete</i> content: full archive tree, every PDF page, selectable text. Heavier format libraries ship as optional <code>_plugins/</code> packs; a missing one just degrades to an honest “download below” line.</li>
     <li><b>File sharing without limits</b>Drag &amp; drop or paste files straight into the post box — multi-GB verified (4&nbsp;GB). A chunked paperclip path with live in-box progress bar and resume-after-failure for flaky networks.</li>
     <li><b>Bulletin board + chat</b>Posts are “tilts” on a grid: drag a card to swap it with another position, rate them 👍👎❤😀, search/filter live by text, author, attachment or content (<code>n:</code>, <code>u:</code>, <code>f:</code>, <code>c:</code> prefixes combine as AND).</li>
     <li><b>No database — one file</b>The whole history lives in <code>chat.txt</code>; attachments in a plain folder. Back it up with any sync tool, move the board by copying two things.</li>
@@ -87,6 +87,7 @@ python tiltboard/app.py            # → http://localhost:8000</pre>
   <p><b>Formatting:</b> <code>\b<b>bold</b></code>, <code>\i<i>italic</i></code>, <code>\u<u>underline</u></code>, <code>~~strikethrough~~</code> — stackable in any order; plain text URLs (http/https/ftp) become clickable and open in a new tab. A built-in emoji picker ships with every page.</p>
   <p><b>Your own header:</b> drop an optional <code>header.html</code> next to the app — it replaces the default top banner with your company name, logo etc., styled to match any theme, shown even on the login screen.</p>
   <p><b>Mobile ready:</b> below ~700&nbsp;px the board collapses to a single column with compact bars — no second app needed for phones and tablets.</p>
+  <p><b>Made to be yours:</b> one <code>config.json</code> drives host/port, theme, grid, upload behaviour, logging, the three-tier password login, the sync mirror and the <code>file_preview</code> / <code>mediainfo</code> switches — while each visitor's name, style and rows/columns live in their own browser cookie and override the config. An optional <code>header.html</code> adds your own banner.</p>
   <p><b>Made by an AI agent</b> in LM Studio Bionic (Qwen3.8-27B-Coder, GGUF on desktop hardware) — from first version to this release in a couple of weeks. See the README’s About section for the full story and per-model speed statistics.</p>
 </section>
 

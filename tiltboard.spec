@@ -1,14 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+from PyInstaller.utils.hooks import collect_all
+
+# pymediainfo: media/image metadata line on cards (MediaInfo.dll rides along)
+_d, _b, _h = collect_all('pymediainfo')
+
 a = Analysis(
     ['app.py'],
     pathex=[],
-    binaries=[],
-    datas=[('styles', 'styles'), ('libs', 'libs'), ('config.json', 'bundled'), ('app.ico', '.')],
+    binaries=_b,
+    datas=[('styles', 'styles'), ('libs', 'libs'), ('config.json', 'bundled'), ('app.ico', '.')] + _d,
     # styles/libs/config bundle inside the .exe; libs = card-preview parsers
     # (pdf.js, mammoth, marked, xlsx, rtfjs); a local folder of each name wins.
-    hiddenimports=[],
+    hiddenimports=_h,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
