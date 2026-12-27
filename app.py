@@ -824,7 +824,9 @@ _TB_FRAME_GLUE = (b"<style>*,::before,::after{user-select:none!important;-webkit
                   b"e.preventDefault();var t=Date.now(),d=t-last;last=d<1000?0:t;"
                   b"if(d<1000)try{parent.postMessage('tb-dbl','*')}catch(_){}},true);"
                   b"document.addEventListener('mouseup',function(){try{if(document.documentElement.classList.contains('tb-sel'))return;var s=getSelection&&getSelection();"
-                  b"if(s)s.removeAllRanges()}catch(_){}},true)})()</script>")
+                  b"if(s)s.removeAllRanges()}catch(_){}},true);"
+                  b"function tbReport(){try{parent.postMessage({tbH:Math.max(document.documentElement.scrollHeight,document.body?document.body.scrollHeight:0)},'*')}catch(_){}}"
+                  b"addEventListener('load',tbReport);addEventListener('resize',tbReport);tbReport()})()</script>")
 
 def _eml_listing(real: str, name: str, full: bool = False) -> bytes:
     """v3.0.0RC6: a pretty .eml view as a COMPLETE html document for the sandboxed preview iframe.
@@ -3626,7 +3628,23 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
      populated regardless of origin). "tb-close" stays accepted so an older spliced copy already loaded in a tab still closes.
      Anything that isn't one of our two exact markers is ignored - other frames/pages may message freely. */
   window.addEventListener("message", (e) => {
-    if (e.data !== "tb-dbl" && e.data !== "tb-close") return;
+    if (e.data !== "tb-dbl" && e.data !== "tb-close") {
+      // v3.0.0RC8: {tbH:n} = the preview iframe reporting its FULL content height (spliced/eml glue posts it on
+      // load+resize). On the BIG card only, the iframe is resized to that height and its own scroll is turned off,
+      // so .tb-zoom-inner becomes the single scroll owner - the old fixed calc(100vh-96px) box clipped the doc's
+      // bottom by however much of the card the username/file rows ate, and the inner bar sat below the fold.
+      // Small cards keep their 760px/zoom:.5 box with inner scrolling untouched. Stale cached copies without the
+      // glue simply never report and keep the CSS fallback height.
+      if (e.data && typeof e.data === "object" && typeof e.data.tbH === "number") {
+        let g = null;
+        for (const fr of document.querySelectorAll("iframe")) if (fr.contentWindow === e.source) { g = fr; break; }
+        if (g && g.closest && g.closest(".tb-zoom-wrap")) {
+          g.style.height = Math.max(e.data.tbH, 200) + "px";
+          g.style.overflow = "hidden";
+        }
+      }
+      return;
+    }
     if (busy || zoomed) { if (!selOn) close(); return; }        // v2.6rc3: selection mode ON - the frame's dblclick belongs to native word-selection, not zoom-close
     let f = null;                                               // small-card path: locate the sender iframe
     for (const fr of document.querySelectorAll("iframe")) if (fr.contentWindow === e.source) { f = fr; break; }
@@ -4712,7 +4730,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .preview-slot[data-type="office_text"] .offsep { opacity: .55; font-size: .72em; letter-spacing: .08em; text-transform: uppercase; margin: .9em 0 .4em; }   /* slide separator - no borders or backgrounds so dark/light themes both stay clean */
 .preview-slot[data-type="office_text"] .offmore { opacity: .55; font-size: .9em; margin-top: .6em; }   /* the honest row-count tail, same visual weight as archive's ellipsis line */
 .tb-zoom-wrap .preview-more { display: none; }            /* the CSS backstop no longer clips here */
-.tb-zoom-wrap .preview-slot[data-type="html"] iframe, .tb-zoom-wrap .preview-slot[data-type="eml"] iframe { width: 100%; height: calc(100vh - 96px); zoom: 1; overflow: auto; }   /* big card keeps full document scale + re-enables inner scrolling */
+.tb-zoom-wrap .preview-slot[data-type="html"] iframe, .tb-zoom-wrap .preview-slot[data-type="eml"] iframe { width: 100%; height: calc(100vh - 96px); zoom: 1; overflow: auto; }   /* big card keeps full document scale; this height is only the FALLBACK - the iframe's tbH report (v3.0.0RC8) resizes it to the full content height and switches its own scroll off, so .tb-zoom-inner scrolls the whole card */
 </style>
 <script>/* v2.1.x: last-resort pass - whatever ran earlier (IIFEs, poller, cache),
    the locked page must end up with only the login dialog + settings gear visible.
