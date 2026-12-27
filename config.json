@@ -6,9 +6,10 @@
   "columns": 3,
   "rotation": 1,
   "style": "neon",
-  "file_preview": 1,
+  "file_preview": 0,
+  "mediainfo": 0,
   "slow_upload": 0,
-  "pass_supervisor": "ovip",
+  "pass_supervisor": "",
   "pass_full_access": "pivo",
   "pass_read_only": "",
   "debug": 0

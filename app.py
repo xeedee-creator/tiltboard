@@ -174,7 +174,7 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "3.0.0RC2"  # v3.0.0RC2: threaded transcode (.part.webm lock + 503 poll), opus audio -ac 2, big-card time carry-over, Range 206, probe retry, auth-park self-heal
+VERSION = "3.0.0RC5"  # v3.0.0RC5: pymediainfo metadata line on picture cards + native media, filename download link under every picture
 #                  v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login
 #                  button upgrades them to a full session with pass_full_access;
@@ -207,7 +207,9 @@ PREVIEW_TYPES = {
     ".rtf": "rtf",
     ".wmf": "wmf",   # v2.4.x: bare metafile / native icon / exe's first icon - GDI+ raster on server
     ".ico": "ico",
+    ".icl": "icl",   # v3.0.0RC5: MS Installer icon library - CAB container of DIBs; biggest entry wins
     ".exe": "exe",
+    ".dll": "exe",   # v3.0.0RC5: .dll rides the exe path (GDI+ icon; PE VERSIONINFO meta line)
     ".psd": "psd", ".tif": "tiff", ".tiff": "tiff",   # v2.8rc1: Pillow-rasterised bitmaps - server PNG cache, same honest-fallback contract as wmf
     ".tga": "tga", ".pcx": "pcx",
     # v2.8rc2: camera RAW family - lazy rawpy (LibRaw) inside _pil_rasterize; .dng is the universal TIFF-based container covering every body that ships no vendor format
@@ -251,6 +253,12 @@ PREVIEW_TYPES = {
 
 # v2.8rc2: the camera-RAW set _pil_rasterize routes to rawpy - derived from PREVIEW_TYPES so there is never a second hand-maintained list
 RAW_EXTS = frozenset(e.lstrip(".") for e, p in PREVIEW_TYPES.items() if p == "raw")
+
+# v3.0.0RC5: every extension that renders as a PICTURE (inline IMAGE_EXTS + the server-rasterised
+# families) - the single set the ?mediainfo=1 photo_meta route and the card JS both key off of,
+# derived from PREVIEW_TYPES so it never drifts when a new picture format is added.
+PICTURE_TYPES = frozenset(["psd", "tiff", "tga", "pcx", "raw", "fits"])
+PICTURE_EXTS = frozenset(e for e, p in PREVIEW_TYPES.items() if p in PICTURE_TYPES) | IMAGE_EXTS
 
 
 def _fits_sky_smooth(buf8: bytearray, wpx: int, hpx: int, thresh: float) -> None:
@@ -1167,6 +1175,187 @@ def _archive_listing(real: str, name: str, full: bool = False):
         return (f"archive listing failed ({e})", False)
 
 
+def _archive_info_line(real: str, name: str) -> str:
+    """v3.0.0RC5: one line of archive facts for the card meta line (same ?mediainfo=1 contract as
+    media/images): file count, raw→stored size + ratio, compression method. Best-effort per format:
+    zip/rar/7z report the compressed side when the reader exposes it; tar/cab/iso/msi only report
+    count + total. Fail-soft: any problem returns "" (no line shown), never raises."""
+    ext = os.path.splitext(name)[1].lower()
+    low = name.lower()
+
+    def _line(n: int, raw: int, comp=None, method: str = "") -> str:
+        parts = [f"{n} file{'s' if n != 1 else ''}"]
+        if raw > 0:
+            parts.append(ac.fmt_size(raw))
+            if comp is not None and comp > 0 and raw > 0:
+                parts.append(f"→ {ac.fmt_size(comp)} ({comp * 100 // raw}%)")
+        if method:
+            parts.append(method)
+        return " | ".join(parts)
+
+    try:
+        import archive_core as ac
+        if ext == ".zip" or (ac.is_archive_name(name)
+                               and not low.endswith((".tar", ".tgz", ".gz"))):
+            with zipfile.ZipFile(real) as z:
+                infos = [i for i in z.infolist() if not i.is_dir()]
+            raw = sum(i.file_size for i in infos)
+            comp = sum(i.compress_size for i in infos)
+            names = {0: "stored", 8: "deflate", 12: "bzip2", 14: "lzma", 93: "zstd"}
+            methods = sorted({names.get(i.compress_type, f"type{i.compress_type}") for i in infos})
+            return _line(len(infos), raw, comp, " + ".join(methods) if methods else "")
+        if ext == ".7z":
+            try:
+                import py7zr
+                with py7zr.SevenZipFile(real, mode="r") as z:
+                    files = [f for f in z.list() if not f.is_directory]
+                raw = sum(getattr(f, "uncompressed", 0) or 0 for f in files)
+                comp = sum(getattr(f, "compressed", 0) or 0 for f in files)
+                return _line(len(files), raw, comp if comp else None)
+            except ImportError:
+                entries, err = ac.collect_7z(real, name)
+                if err is not None:
+                    return ""
+                files = [e for e in entries if not e[1]]
+                return _line(len(files), sum(e[2] for e in files))
+        if ext == ".rar":
+            try:
+                import rarfile
+                with rarfile.RarFile(real) as rf:
+                    files = [f for f in rf.infolist() if not f.is_dir()]
+                raw = sum(f.file_size for f in files)
+                comp = sum(getattr(f, "compress_size", 0) or 0 for f in files)
+                return _line(len(files), raw, comp if comp else None)
+            except ImportError:
+                entries, err = ac.collect_rar(real, name)
+                if err is not None:
+                    return ""
+                files = [e for e in entries if not e[1]]
+                return _line(len(files), sum(e[2] for e in files))
+        if ext in (".tar", ".tgz", ".gz") or low.endswith((".tar.gz", ".tar.bz2", ".tar.xz")):
+            with tarfile.open(real, mode="r:*") as t:
+                members = t.getmembers()
+            files = [m for m in members if m.isfile()]
+            raw = sum(m.size for m in files)
+            with open(real, "rb") as fh:
+                magic = fh.read(6)
+            wrapper = "gzip" if magic[:2] == b"\x1f\x8b" else "bzip2" if magic[:3] == b"BZh" else "xz" if magic[:6] == b"\xfd7zXZ" else ""
+            return _line(len(files), raw, None, wrapper)
+        if ext in (".cab", ".iso"):
+            entries, err = ac.collect_libarchive(real, name)
+            if err is not None:
+                return ""
+            files = [e for e in entries if not e[1]]
+            return _line(len(files), sum(e[2] for e in files), None, "libarchive")
+        if ext == ".msi":
+            entries, err = ac.collect_msi(real, name)
+            if err is not None:
+                return ""
+            files = [e for e in entries if not e[1]]
+            return _line(len(files), sum(e[2] for e in files), None, "msi")
+        return ""
+    except Exception as e:
+        log.warning("archive info line of %s failed: %r", name, e)
+        return ""
+
+
+def _exe_info_line(real: str) -> str:
+    """v3.0.0RC5: one line of facts for .exe/.dll cards, same ?mediainfo=1 contract as media/images.
+    Pure-stdlib PE parse: MZ/PE sanity check -> raw UTF-16 scan for the VS_VERSION_INFO
+    signature (icon-extractor philosophy - no resource-directory tree walk) -> the
+    StringFileInfo sub-block's named children (FileVersion, FileDescription, CompanyName, ...).
+    No library needed. Fail-soft: any malformed/absent resource returns "" (no line shown)."""
+    try:
+        with open(real, "rb") as fh:
+            data = fh.read()
+        if data[:2] != b"MZ":
+            return ""
+        e_lfanew = int.from_bytes(data[0x3C:0x40], "little")
+        if data[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+            return ""
+        # v3.0.0RC5: raw UTF-16 scan for the VS_VERSION_INFO signature (same
+        # philosophy as the icon extractor - walking the PE resource-directory
+        # tree fails in many binaries). Root blob starts 12 bytes before the key.
+        key16 = "VS_VERSION_INFO".encode("utf-16-le")
+        ver = None
+        pos = data.find(key16)
+        while pos >= 0:
+            cand = pos - 12
+            if cand >= 0 and b"\xbd\x04\xef\xfe" in data[cand:cand + 256]:
+                ver = cand
+                break
+            pos = data.find(key16, pos + 2)
+        if ver is None:
+            return ""
+        wlen = int.from_bytes(data[ver:ver + 2], "little") or len(data) - ver
+        blob = data[ver:ver + wlen]
+
+        # VS_FIXEDFILEINFO value: 52 bytes starting at its signature; the next
+        # sub-block (StringFileInfo) sits right after it.
+        sig = blob.find(b"\xbd\x04\xef\xfe")
+        if sig < 0:
+            return ""
+        fields = {}
+
+        def read_key16(b: bytes, i: int) -> int:
+            """index just past the UTF-16LE null terminator of the key at i (even offsets only)"""
+            j = i
+            while j + 1 < len(b) and not (b[j] == 0 and b[j + 1] == 0):
+                j += 2
+            return j + 2
+
+        p = sig + 52
+        while p + 6 <= len(blob):
+            slen = int.from_bytes(blob[p:p + 2], "little")
+            if slen < 6:
+                break
+            if p + slen > len(blob):
+                # some writers under-report the root wLength (e.g. Audacity 3.7.3
+                # says 328 while the StringFileInfo block declares 1250) - trust
+                # the sub-block's own length and re-slice from the file (zero-
+                # padding would cut every value that crosses the old wLength),
+                # capped at 64K
+                if slen > 65536 or ver + p + slen > len(data):
+                    break
+                blob = data[ver:ver + p + slen]
+            svlen = int.from_bytes(blob[p + 2:p + 4], "little")
+            stype = blob[p + 4]
+            if stype == 1:                       # StringFileInfo: string table follows
+                k = read_key16(blob, p + 6)
+                # bound by the sub-block's own length - some writers (Audacity)
+                # also under-report the table's tlen field
+                tend = p + slen
+                r2 = read_key16(blob, k + 6)     # after the language key (e.g. 040904B0)
+                while r2 + 4 <= tend:
+                    clen = int.from_bytes(blob[r2:r2 + 2], "little")
+                    if clen < 6 or r2 + clen > tend:
+                        break
+                    cv = blob[r2:r2 + clen]
+                    csz = int.from_bytes(cv[2:4], "little")   # value char count
+                    j = 6
+                    while j + 1 < len(cv) and not (cv[j] == 0 and cv[j + 1] == 0):
+                        j += 2
+                    key = cv[6:j].decode("utf-16-le", "replace")
+                    cq = j + 2
+                    cq += (4 - (cq % 4)) % 4     # align to 4
+                    val = cv[cq:cq + csz * 2].decode("utf-16-le", "replace").rstrip("\0")
+                    fields.setdefault(key, val)
+                    r2 += (clen + 3) & ~3
+            p += (slen + 3) & ~3
+        parts = []
+        fv, pv = fields.get("FileVersion", "").strip(), fields.get("ProductVersion", "").strip()
+        if fv and fv != ",":  # some writers (hwi_746) keep an all-spaces FileVersion - no 'v' line then
+            parts.append(f"v{fv}" + (f" (product {pv})" if pv and pv != fv and pv != "," else ""))
+        for k in ("FileDescription", "ProductName", "CompanyName", "LegalCopyright"):
+            v = fields.get(k, "").strip()
+            if v:
+                parts.append(v)
+        return " | ".join(parts[:4])
+    except Exception as e:
+        log.warning("exe info line failed: %r", e)
+        return ""
+
+
 def load_config() -> dict:
     """Read host/port/data_folder/rows/columns/style/slow_upload + sync keys (v2.0.0) from config.json.
 
@@ -1255,6 +1444,13 @@ def load_config() -> dict:
             log.warning(f"invalid '{_name}' in config.json; using 1")
     rotation = 1 if rotation not in (0, 1) else rotation
     file_preview = 1 if file_preview not in (0, 1) else file_preview
+    mediainfo = raw.get("mediainfo", 1)                 # v3.0.0RC5: 0 kills the one-line facts strip on media/picture/archive cards
+    if isinstance(mediainfo, str):
+        try: mediainfo = int(mediainfo.strip())
+        except ValueError: mediainfo = None
+    if mediainfo not in (0, 1):                         # same pattern as rotation/file_preview - junk -> default on, console note only
+        log.warning("invalid 'mediainfo' in config.json; using 1")
+        mediainfo = 1
     pass_sup = str(raw.get("pass_supervisor", "") or "").strip()   # v2.6RC1: supervisor delete key
     if pass_sup and not pass_full:
         # v2.6RC1: a supervisor-only board stays OPEN - anonymous acts as full, /delete still needs the key
@@ -1268,6 +1464,7 @@ def load_config() -> dict:
             # v2.6RC1: absent keys default to today's behaviour - rotation on, previews on, no supervisor
             "rotation": rotation,
             "file_preview": file_preview,
+            "mediainfo": mediainfo,
             "pass_supervisor": pass_sup}
 
 
@@ -1310,6 +1507,8 @@ def ensure_default_config() -> None:
                            "pass_full_access": "", "pass_read_only": "",
                            # v2.6RC1: rotation/file_preview 1 = today's behaviour; pass_supervisor empty = no supervisor role
                            "rotation": 1, "file_preview": 1,
+                           # v3.0.0RC5: mediainfo 1 = one facts line on media/picture/archive cards
+                           "mediainfo": 1,
                            "pass_supervisor": ""}
                 json.dump(payload, f, indent=2)
             else:
@@ -1341,6 +1540,7 @@ SYNC_TOKEN = CONFIG["sync_token"]       # both servers must hold the same string
 # v2.6RC1: config switches that gate rendering (defaults above keep today's behaviour when keys are missing)
 ROTATION_OFF = CONFIG["rotation"] == 0            # "rotation": 0 -> every card renders at 0deg; --tilt CSS animations untouched
 FILE_PREVIEW = CONFIG["file_preview"] != 0        # "file_preview": 0 -> cards keep the download link only (pre-v2.4)
+MEDIAINFO_ON = CONFIG["mediainfo"] != 0           # v3.0.0RC5: "mediainfo": 0 -> no facts line on media/picture/archive cards; the ?mediainfo=1 route answers with ""
 AUTH_FULL = CONFIG["pass_full_access"]  # v2.1.0: password granting full access (post/delete/rate/download/read)
 AUTH_RO = CONFIG["pass_read_only"]      # different non-empty value -> read-only role; identical to AUTH_FULL -> grants full
 # v2.6RC1: pass_supervisor set -> a third role exists and /delete is locked to it alone;
@@ -2492,8 +2692,21 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
           dl.textContent = "\u2B07";
           wrap.appendChild(img);
           wrap.appendChild(dl);
-          div.appendChild(span);
+          div.appendChild(span);                      // v3.0.0RC5: meta line sits between name and picture, fetched from the same route the JS media cards use
+          const mli = document.createElement("div");
+          mli.className = "tb-media-meta";   // v3.0.0RC5: styling lives in the one shared CSS rule
+          div.appendChild(mli);
+          fetch(post.attach.url + "?mediainfo=1")
+            .then(function (r) { return r.ok ? r.text() : ""; })
+            .then(function (t) { t = (t || "").trim(); if (t) mli.textContent = t; })
+            .catch(function () {});
           div.appendChild(wrap);
+          const dli = document.createElement("a");  // v3.0.0RC5: filename link, same as other formats
+          dli.href = post.attach.url;
+          dli.download = post.attach.name;
+          dli.className = "download";
+          dli.textContent = "\u{1F4C4} " + post.attach.name;
+          div.appendChild(dli);
         } else if (post.attach.preview) {              // v2.3.0: in-card preview + download link
           const slot = document.createElement("span");
           slot.className = "preview-slot";
@@ -3723,16 +3936,30 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     el.src = slot.dataset.url + (slot.dataset.url.includes("#") ? "" : "#t=0.001");
     el.controls = true;                                   // play/pause, seek, volume - built in
     el.preload = "metadata";
+    /* v3.0.0RC5: one metadata line ABOVE the player (codec/resolution/bitrate or sample-rate/channels/bitrate) -
+       the same ?mediainfo=1 route the stage-2 containers use, now also answering native media. Pure decoration:
+       a failed or empty fetch just leaves no line, the player is already appended and untouched */
+    var meta = document.createElement("div");
+    meta.className = "tb-media-meta";   // v3.0.0RC5: styling lives in the one shared CSS rule, same look as the stage-2 container line
     slot.appendChild(el);
+    slot.insertBefore(meta, el);   // meta above the player; el must be a child first or insertBefore throws
+    tbMediaMeta(slot, meta);
+  }
+  function tbMediaMeta(slot, meta) {              // v3.0.0RC5: one shared facts-line fetch for every media card - empty answer (e.g. config "mediainfo": 0) just leaves no line
+    fetch(slot.dataset.url + "?mediainfo=1")
+      .then(function (r) { return r.ok ? r.text() : ""; })
+      .then(function (t) { t = (t || "").trim(); if (t) meta.textContent = t; })
+      .catch(function () {});
   }
   async function renderMediaInfo(slot) {                  // v3.0.0RC1 stage 2: .avi/.mkv/.mka/.wma/.mpg/.mpeg - browsers can't play these inline, so the card shows one server-generated metadata line (lazy pymediainfo) instead of a dead player
-    var r = await fetch(slot.dataset.url + "?mediainfo=1");
-    if (!r.ok) throw new Error("mediainfo HTTP " + r.status);
-    var line = (await r.text()).trim();
     slot.innerHTML = "";
+    var meta = document.createElement("div");
+    meta.className = "tb-media-meta";
     var pre = document.createElement("pre");
-    pre.textContent = line || "no metadata for this file";
+    pre.textContent = "";
+    slot.appendChild(meta);
     slot.appendChild(pre);
+    tbMediaMeta(slot, meta);
     tbMediaTranscode(slot);   // v3.0.0RC2: EVERY card probes now - the small card upgrades from metadata line to a real player (first frame + controls) as soon as the webm exists; the probe is a 1-byte Range so a cached transcode costs nothing and no-ffmpeg falls back to the line silently
   }
   function tbMediaTranscode(slot) {                // v3.0.0RC1 stage 3: player upgrade - /media/ returns 200 webm when a transcode exists (or one is produced on the spot), 503 while an encode runs, 404 = no ffmpeg and the metadata line + download below stay as-is. v3.0.0RC2: the encode moved to a server-side thread, so 503 becomes a patient poll (every 5s, up to ~24min) instead of one retry - a 90-minute movie just takes a while, the note says so
@@ -3769,23 +3996,43 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     im.style.cssText = (t === "wmf")                                   // big metafiles fill the card
       ? "width:100%;height:auto;display:block;background:#fff;border-radius:4px"
       : "max-width:100%;display:block;margin:0 auto;background:#fff";  // icons: native size, centered - no stretch
-    if (t !== "wmf") im.onload = function () {            /* v2.4.x: sub-256 icon -> render 2x */
+    if (t !== "wmf") im.onload = function () {            /* v3.0.0RC5: ico/exe/icl -> 2x, but only when the 2x box still fits INSIDE the card (user rule: 2x is for icons whose doubled size is smaller than the card) - a 256px source on a small card would otherwise be clamped by maxWidth into a squashed aspect; big-card zoom re-renders with the much larger card box so the same icons get their 2x there */
       var w = im.naturalWidth, h = im.naturalHeight;
-      if (w > 0 && Math.max(w, h) < 256) {
-        im.style.width = (w * 2) + "px"; im.style.height = (h * 2) + "px"; im.style.maxWidth = "100%";
+      if (w > 0) {
+        var card = slot.closest(".tilt") || slot.parentElement;
+        var cw = card ? card.clientWidth : 0, ch = card ? card.clientHeight : 0;
+        var k = (cw && ch && w * 2 <= cw && h * 2 <= ch) ? 2 : 1;
+        im.style.width = (w * k) + "px"; im.style.height = (h * k) + "px"; im.style.maxWidth = "100%";
       }
     };
     im.onerror = () => { slot.textContent = "preview unavailable - download below"; };
     im.src = "/" + t + "/" + unescape(encodeURIComponent(slot.dataset.url.slice("/files/".length)));
+    /* v3.0.0RC5: meta line ABOVE the GDI+ raster (exe/dll PE VERSIONINFO, ico, wmf) - inserted before the img so it sits between username and content, same order as renderRastPreview; fail-soft, no line on empty */
+    var meta = document.createElement("div");
+    meta.className = "tb-media-meta";
+    slot.appendChild(meta);
     slot.appendChild(im);
+    fetch(slot.dataset.url + "?mediainfo=1")
+      .then(function (r) { return r.ok ? r.text() : ""; })
+      .then(function (t2) { t2 = (t2 || "").trim(); if (t2) meta.textContent = t2; })
+      .catch(function () {});
   }
   function renderRastPreview(slot) {                // v2.8rc1: .psd/.tif(f)/.tga/.pcx -> server-side Pillow raster (cached PNG)
+    /* v3.0.0RC5: one metadata line ABOVE the raster (.raw/.fits/.psd/.tiff/.tga/.pcx ride this path, not the is_image one) -
+       same ?mediainfo=1 contract and same .tb-media-meta class as the media + picture lines; fail-soft, no line on empty */
+    var meta = document.createElement("div");
+    meta.className = "tb-media-meta";
+    slot.appendChild(meta);
     var im = document.createElement("img");
     im.style.cssText = "max-width:100%;height:auto;display:block;margin:0 auto;background:#fff;border-radius:4px";
     /* v2.8rc1: a 2nd failure must not rewrite the slot - the big-card re-render runs in parallel with this small one and both share the same dataset.url; the onerror line is already there */
-    im.onerror = () => { if (slot.firstChild === im) slot.textContent = "preview unavailable - download below"; };
+    im.onerror = () => { if (slot.querySelector("img") === im) slot.textContent = "preview unavailable - download below"; };
     im.src = "/" + slot.dataset.type + "/" + unescape(encodeURIComponent(slot.dataset.url.slice("/files/".length)));
     slot.appendChild(im);
+    fetch(slot.dataset.url + "?mediainfo=1")
+      .then(function (r) { return r.ok ? r.text() : ""; })
+      .then(function (t) { t = (t || "").trim(); if (t) meta.textContent = t; })
+      .catch(function () {});
   }
   /* v2.8rc1: live DXF viewers must be destroyed when their card is re-rendered or the zoom closes, otherwise every open leaks a WebGL context (Chrome caps active contexts and the next drawing silently dies) */
   var dxfLive = [];
@@ -3818,9 +4065,18 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (!r.ok) throw new Error("listing HTTP " + r.status);
     var lines = (await r.text()).split(/\r?\n/).slice(0, 20);
     slot.innerHTML = "";
+    /* v3.0.0RC5: one info line ABOVE the tree (files count | raw -> compressed % | method, per format best-effort) -
+       same ?mediainfo=1 contract and same .tb-media-meta class as the media/picture lines; fail-soft, no line on empty */
+    var meta = document.createElement("div");
+    meta.className = "tb-media-meta";
+    slot.appendChild(meta);
     var pre = document.createElement("pre");
     pre.textContent = lines.join("\n") + (lines.length ? "…" : "");
     slot.appendChild(pre);
+    fetch(slot.dataset.url + "?mediainfo=1")
+      .then(function (r) { return r.ok ? r.text() : ""; })
+      .then(function (t) { t = (t || "").trim(); if (t) meta.textContent = t; })
+      .catch(function () {});
   }
   async function renderOfficeText(slot) {                // v2.7RC1 tier A: .pptx/.odt/.ods/.odp - a server-generated FORMATTED fragment
     var r = await fetch(slot.dataset.url + (slot.dataset.url.includes("?") ? "&" : "?") + "office=1");   // not a line list anymore: positioned slide boxes + proportional cqw-sized spans; the row cap (one block per slide for pptx) is applied server-side (full=0 default)
@@ -3839,7 +4095,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "markdown") await renderMarkdown(slot);
       else if (t === "excel") await renderExcel(slot);
       else if (t === "rtf") await renderRtf(slot);
-      else if (t === "wmf" || t === "ico" || t === "exe") renderGdiPreview(slot, t);
+      else if (t === "wmf" || t === "ico" || t === "exe" || t === "icl") renderGdiPreview(slot, t);
       else if (t === "psd" || t === "tiff" || t === "tga" || t === "pcx" || t === "raw" || t === "fits") renderRastPreview(slot);   // v2.8rc1+rc2: Pillow-rasterised bitmaps, camera RAW via lazy rawpy, and uncompressed FITS through the stdlib reader - one shared cached-PNG contract for all of them
       else if (t === "office_text") await renderOfficeText(slot);   // v2.7RC1: pptx + ODF text extract
       else if (t === "text") await renderText(slot);
@@ -4125,6 +4381,10 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
    348 px cap shows ~23 uncapped lines while the server-side capped 20-line previews stay fully visible */
 .preview-slot pre { font-size: 10px; line-height: 1.5;
   white-space: pre; overflow: hidden; max-height: 348px; }   /* v2.6rc2: a bit smaller, still trim-only (no scrollbars anywhere on small cards) */
+/* v3.0.0RC5: the ONE metadata line style shared by every picture/media/raster card - same 10px rhythm and
+   theme-inherited ink as the stage-2 container line (a <pre> in the slot), no per-renderer inline copies */
+.tb-media-meta { font-size: 10px; line-height: 1.5; margin: 0 0 2px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .preview-slot[data-type="archive"] pre { line-height: 1.2; }   /* v2.7RC8b: zero leading (1) made box-drawing glyphs draw slightly into their neighbours' rows - this font paints them ~taller than the em-box, so a touch of clearance is mandatory; +20% is exactly +2px/line at the 10px card mono and lands between the old broken-gutter 1.5 and the overlapping 1 (unitless keeps big cards proportionally identical); text/code previews still ride their own reading rhythm untouched */
 /* markdown / docx previews share one slightly smaller font and a bottom cap - right side is
    clipped by the slot's own overflow rule above */
@@ -4176,8 +4436,12 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
   background: #000; border-radius: 4px; }
 /* v2.4.x: icon-type previews (.ico/.exe) centre the raster on both axes in the remaining
    card space, and their download link leaves flow for a fixed bottom-centre spot */
-.preview-slot[data-type="ico"], .preview-slot[data-type="exe"] { display: flex;
-  align-items: center; justify-content: center; min-height: 120px; }
+.preview-slot[data-type="ico"], .preview-slot[data-type="exe"] { display: flex; flex-wrap: wrap;
+  align-items: center; justify-content: center; align-content: center; min-height: 120px; }
+/* v3.0.0RC5: the meta line is a flex ITEM of the icon slot's centring row - without a full-width
+   basis it sits BESIDE the raster (vertically centred left of it). flex-basis 100% claims its own
+   first line; the img then wraps below and stays centred as before. */
+.preview-slot[data-type="ico"] .tb-media-meta, .preview-slot[data-type="exe"] .tb-media-meta { flex: 0 0 100%; text-align: center; }
 .tilt[data-icard] a.download { position: absolute; bottom: 4px; left: 50%;
   transform: translateX(-50%); white-space: nowrap; z-index: 1; }
 /* the "more content below" hint added by capBlocks */
@@ -4530,11 +4794,23 @@ def render_posts(page: int = 1) -> str:
         if attach:
             if attach["is_image"]:
                 # v1.5.3: hover a picture -> download icon in its right-bottom corner
-                extra = (f'<span class="attach-img"><img class="preview" '
+                # v3.0.0RC5: one metadata line (pymediainfo, fail-soft) between the name and the picture
+                # (same spot as the container mediainfo line) + filename download link, same pattern as every format
+                meta_line = ""
+                try:
+                    tbm = _plugin_map_get().get("tb_media") or importlib.import_module("tb_media")
+                    meta_line = tbm.photo_meta(os.path.join(DATA_FOLDER, attach["name"]), attach["name"])
+                except Exception:
+                    meta_line = ""
+                meta_html = (f'<div class="tb-media-meta">{html.escape(meta_line)}</div>') if meta_line else ""   # v3.0.0RC5: styling in the one shared CSS rule
+                extra = (f'{meta_html}'
+                         f'<span class="attach-img"><img class="preview" '
                          f'src="{html.escape(attach["url"])}" alt="{html.escape(attach["name"])}">'
                          f'<a class="dl" href="{html.escape(attach["url"])}" '
                          f'download="{html.escape(attach["name"], quote=True)}" '
-                         f'title="Download">&#11015;</a></span>')
+                         f'title="Download">&#11015;</a></span>'
+                         f'<a class="download" href="{html.escape(attach["url"])}">'
+                         f'\U0001F4C4 {html.escape(attach["name"])}</a>')
             elif attach.get("preview"):
                 # v2.3.0: in-card preview slot (renderer below) + download link always kept
                 ptype = html.escape(attach["preview"])
@@ -4751,7 +5027,7 @@ class Handler(BaseHTTPRequestHandler):
             # version-pinned files: cache them for a year, re-validated only on app update
             self._send(200, body, {"Content-Type": ctype,
                                    "Cache-Control": "public, max-age=31536000"})
-        elif path.startswith(("/wmf/", "/ico/", "/exe/")):  # v2.4.x: GDI+ raster previews (.wmf/.ico/.exe)
+        elif path.startswith(("/wmf/", "/ico/", "/exe/", "/icl/")):  # v2.4.x: GDI+ raster previews (.wmf/.ico/.exe); v3.0.0RC5: +.icl
             self._gdi_preview(path)
         elif path.startswith("/media/"):  # v3.0.0RC1 stage 3: ffmpeg webm transcode for the stage-2 containers, big card only
             self._ffmpeg_preview(path)
@@ -4809,10 +5085,42 @@ class Handler(BaseHTTPRequestHandler):
             # v3.0.0RC1 stage 2: ?mediainfo=1 on the browser-unplayable containers (.avi/.mkv/.mka/.wma/.mpg/.mpeg) -
             # the card slot loads one server-generated metadata line (duration/codec/resolution via lazy pymediainfo),
             # never raw bytes; big card offers the ffmpeg transcode on top of it in stage 3.
-            if PREVIEW_TYPES.get(os.path.splitext(name)[1].lower()) == "mediainfo" and qs.get("mediainfo") == ["1"]:
+            # v3.0.0RC5: the guard widens - native playable media (.mp4/.mp3/...) now answer ?mediainfo=1 too (the
+            # card JS fetches the same one-line facts to display under the player), and pictures answer it as well
+            # (photo_meta: resolution + EXIF facts, empty string = no line). tb_media is reached directly for both
+            # families - _plugin_map only carries the stage-2 SUPPORTS list.
+            # v3.0.0RC5: archives answer it too - one facts line (file count, raw→stored + ratio, method) via
+            # _archive_info_line, the same .tb-media-meta slot the pictures/media use; "" = no line.
+            _extm = os.path.splitext(name)[1].lower()
+            if qs.get("mediainfo") == ["1"] and (PREVIEW_TYPES.get(_extm) in ("mediainfo", "media") or _extm in PICTURE_EXTS
+                                                 or PREVIEW_TYPES.get(_extm) in ("archive", "exe", "ico", "wmf", "icl") or _is_archive_name(name)):   # v3.0.0RC5c: icl rides the GDI-preview path too, so it must answer ?mediainfo=1 like its siblings
+                if not MEDIAINFO_ON:                  # v3.0.0RC5: "mediainfo": 0 -> empty line everywhere; the card JS drops empty text, so no strip is shown
+                    self._send(200, b"", {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"})
+                    return
                 try:  # fail-soft: a metadata problem degrades to a note, never a 404 the browser can't display
-                    _mmod = _plugin_map_get().get(os.path.splitext(name)[1].lower())   # v3.0.0RC4: tb_media owns the metadata line now
-                    meta_line = _mmod.meta(real, name) if _mmod else "no metadata reader on this board (tb_media plugin)"
+                    _mmod = _plugin_map_get().get(_extm)
+                    if _mmod is None:   # natives/images: tb_media itself is the metadata reader
+                        try:
+                            _mmod = importlib.import_module("tb_media")
+                        except Exception:
+                            _mmod = None
+                    if PREVIEW_TYPES.get(_extm) == "archive" or _is_archive_name(name):
+                        meta_line = _archive_info_line(real, name)
+                    elif _extm in (".exe", ".dll"):
+                        # v3.0.0RC5: PE version resource - pure-stdlib parse, no library needed
+                        meta_line = _exe_info_line(real)
+                    elif _extm in PICTURE_EXTS:
+                        # v3.0.0RC5b: pictures are ALWAYS read via tb_media.photo_meta - the plugin map may carry
+                        # a format module instead (.nrw -> tb_raw, .fits -> tb_fits) and those have no photo_meta
+                        if _mmod is not None and hasattr(_mmod, "photo_meta"):
+                            meta_line = _mmod.photo_meta(real, name)
+                        else:
+                            try:
+                                meta_line = importlib.import_module("tb_media").photo_meta(real, name)
+                            except Exception:
+                                meta_line = ""
+                    else:
+                        meta_line = _mmod.meta(real, name) if _mmod else ""  # v3.0.0RC5: no reader -> no line (JS hides empty metas)
                 except Exception as e:
                     meta_line = f"metadata failed ({e}) - download below"
                 self._send(200, meta_line.encode("utf-8"),
@@ -4926,7 +5234,8 @@ class Handler(BaseHTTPRequestHandler):
             contained = os.path.commonpath([real, root]) == root
         except ValueError:
             contained = False
-        if not contained or not real.lower().endswith("." + ext):
+        if not contained or not (real.lower().endswith("." + ext)
+                                 or (ext == "exe" and real.lower().endswith(".dll"))):  # v3.0.0RC5: .dll cards are routed to /exe/ (same PE extractor)
             log.warning("%s preview 404 for %r - not in data/ or extension mismatch", ext, name)
             self._send(404, b"Not found")
             return
@@ -4939,9 +5248,18 @@ class Handler(BaseHTTPRequestHandler):
         if not (os.path.isfile(cached) and os.path.getmtime(cached) >= os.path.getmtime(real)):
             try:
                 os.makedirs(cache_dir, exist_ok=True)
-                if ext == "exe":  # v2.4.x: [System.Drawing.Icon]::ExtractAssociatedIcon straight on the .exe
-                    if not self._gdi_rasterize(real, cached):           # same call Windows Explorer uses for icons
-                        log.warning("exe preview of %s failed - no usable embedded icon", name)
+                if ext == "exe":  # v3.0.0RC5: biggest embedded icon from raw .rsrc (PNG or DIB+mask) -
+                                  # GDI+'s ExtractAssociatedIcon only picks ONE (often a small 16/32px)
+                    ok = False
+                    raw = self._wrap_ex_icon_blob(self._extract_first_ex_icon(real))
+                    if raw:
+                        with open(cached + ".raw", "wb") as f:
+                            f.write(raw)
+                        ok = self._gdi_rasterize(cached + ".raw", cached)
+                    if not ok:  # extractor found nothing (stripped .rsrc) -> Explorer-style fallback
+                        ok = self._gdi_rasterize(real, cached)
+                        if not ok:
+                            log.warning("exe preview of %s failed - no usable embedded icon", name)
                 elif ext == "ico":    # v2.4.x: multi-image / PNG-compressed icons can defeat GDI+
                     if not self._gdi_rasterize(real, cached):
                         embedded = self._largest_ico_image_bytes(real)
@@ -4951,6 +5269,15 @@ class Handler(BaseHTTPRequestHandler):
                             with open(cached + ".raw", "wb") as f:
                                 f.write(embedded)
                             self._gdi_rasterize(cached + ".raw", cached)  # re-encode via memory stream
+                elif ext == "icl":   # v3.0.0RC5: MS Installer icon library (MS-CAB of DIBs) -
+                                     # decompress, pick the biggest DIB, re-pack + rasterise like .ico
+                    embedded = self._largest_icl_image_bytes(real)
+                    if not embedded:
+                        log.warning("icl preview of %s failed: no embedded DIB image", name)
+                    else:
+                        with open(cached + ".raw", "wb") as f:
+                            f.write(embedded)
+                        self._gdi_rasterize(cached + ".raw", cached)  # re-encode via memory stream
                 else:      # wmf
                     if not self._gdi_rasterize(real, cached):
                         log.warning("wmf preview of %s failed - GDI+ FromFile rejected it", name)
@@ -5082,6 +5409,86 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     @staticmethod
+    def _largest_icl_image_bytes(icl_path) -> bytes | None:
+        """v3.0.0RC5: biggest DIB inside an .icl (MS Installer icon library = MS-CAB container).
+
+        Pure stdlib (struct + zlib). The CAB's CFFILE table is walked to concatenate every
+        member's decompressed bytes (typeCompress 0 = raw, 1 = MSZIP raw-deflate after a
+        2-byte header), then the joined stream is scanned for BITMAPINFOHEADER DIBs exactly
+        like the exe .rsrc walk - keep the largest, first-on-tie. Result goes through
+        _wrap_ex_icon_blob for the ICONDIR re-pack. None = no usable DIB inside."""
+        import struct, zlib
+        try:
+            with open(icl_path, "rb") as f:
+                data = f.read()
+            if len(data) < 40 or data[:4] != b"MSCF":
+                return None
+            cb_cab, coff_files = struct.unpack_from("<II", data, 8)
+            if coff_files + 4 > len(data):
+                return None
+            n_folders = struct.unpack_from("<H", data, coff_files)[0]
+            folders = []
+            for i in range(n_folders):
+                rec = data[coff_files + 2 + i * 14: coff_files + 16 + i * 14]
+                if len(rec) < 14:
+                    break
+                coff_dir, type_comp, cf_data = struct.unpack_from("<IHI", rec, 0)
+                folders.append((coff_dir, type_comp, cf_data))
+            p = coff_files + 2 + n_folders * 14
+            n_files = struct.unpack_from("<H", data, p)[0]
+            p += 2
+            blob = bytearray()
+            for _ in range(n_files):
+                flags = struct.unpack_from("<H", data, p)[0]
+                p += 8                                     # FLAGS + Time1/2 + Date
+                nl = data[p]; p += 1                       # name length (1-byte) + name (utf-16 when flagged)
+                name = data[p:p + nl * (2 if flags & 0x0008 else 1)]
+                p += nl * (2 if flags & 0x0008 else 1)
+                if flags & 0x0080:                         # compressed size present (only when not fully uncompressed)
+                    p += 4
+                p += 4                                     # target uncomp size (ignored - folders carry it)
+                folder = folders[min(struct.unpack_from("<H", data, p)[0], len(folders) - 1)]
+                p += 2
+                i_off, type_comp, cf_data = folder
+                i = i_off
+                while i < cf_data:                         # this member's RGB data is one or more chunks of its folder
+                    rgci = data[i:i + 8]
+                    if len(rgci) < 8:
+                        break
+                    c_off, c_comp, _c_uncomp = struct.unpack_from("<III", rgci, 0)
+                    chunk = data[c_off:c_off + c_comp]
+                    if type_comp == 1:
+                        chunk = zlib.decompressobj(-15).decompress(chunk[2:])   # MSZIP: 2-byte header + raw deflate
+                    blob += chunk
+                    if not (c_comp & 0x80000000):
+                        break                              # last chunk of the folder (no continuation bit)
+                    i = c_off + c_comp
+            # scan the joined stream for classic BITMAPINFOHEADER DIBs - same rules as the .rsrc walk
+            best, best_px = None, -1
+            pos = blob.find(b"\x28\x00\x00\x00")
+            while pos >= 0:
+                if len(blob) < pos + 40:
+                    break
+                w_, h_ = struct.unpack_from("<ii", blob, pos + 4)
+                planes_, bpp_ = struct.unpack_from("<HH", blob, pos + 12)
+                comp_, _nrchans = struct.unpack_from("<II", blob, pos + 16)
+                if (planes_ == 1 and bpp_ in (32, 24) and comp_ == 0
+                        and 0 < w_ <= 512 and abs(h_) <= 512):
+                    rowbytes = ((w_ * bpp_ + 31) // 32) * 4
+                    end = pos + 40 + rowbytes * abs(h_) + (((w_ + 31) // 32) * 4) * abs(h_)  # pixels + AND mask
+                    if end <= len(blob):
+                        px_ = w_ * abs(h_)
+                        if px_ > best_px:
+                            best, best_px = bytes(blob[pos:end]), px_
+                pos = blob.find(b"\x28\x00\x00\x00", pos + 4)
+            if best is None:
+                log.debug("icl: no DIB image inside %s", os.path.basename(icl_path))
+            return best
+        except Exception as e:
+            log.debug("icl extract failed for %s: %s", os.path.basename(icl_path), e)
+            return None
+
+    @staticmethod
     def _gdi_rasterize(src: str, dst: str) -> bool:
         """v2.4.x: render a bare .wmf/.ico (GDI+ FromFile), or an executable's first embedded
         icon ([System.Drawing.Icon]::ExtractAssociatedIcon), natively sized on a white bitmap.
@@ -5090,7 +5497,7 @@ class Handler(BaseHTTPRequestHandler):
         # and apostrophe file names. [System.Drawing.Icon]::ExtractAssociatedIcon is what Windows
         # Explorer itself uses for .exe icons; no PE parsing or pip deps needed.
         img_stmt = ("[System.Drawing.Icon]::ExtractAssociatedIcon($src)"
-                    if src.lower().endswith(".exe")
+                    if src.lower().endswith((".exe", ".dll"))  # v3.0.0RC5: DLLs route here too - their icons live in the shell/icon cache, not raw-scannable .rsrc bytes, so FromFile rejects them
                     else "[System.Drawing.Image]::FromFile($src)")
         script = (
             "$src = $args[0]\r\n"
@@ -5319,8 +5726,8 @@ class Handler(BaseHTTPRequestHandler):
             w = struct.unpack_from("<I", raw, 4)[0]
             h = abs(struct.unpack_from("<i", raw, 8)[0]) or w   # height signed: negative = top-down
             planes, bpp = struct.unpack_from("<HH", raw, 12)
-            entry = struct.pack("<BBBBHHII",
-                                w % 256 or 256, h % 256 or 256,
+            entry = struct.pack("<BBBBHHII",  # v3.0.0RC5: 256px icons store as 0 in ICONDIR (was inverted -> struct overflow)
+                                w % 256, h % 256,
                                 0, 0, planes & 0xFFFF or 1, bpp & 0xFFFF or 32,
                                 len(raw), 22)
             return b"\x00\x00\x01\x00" + struct.pack("<H", 1) + entry + raw

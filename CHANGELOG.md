@@ -2,6 +2,40 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0RC5] - 2026-12-27
+
+The metadata RC — every picture, media, archive and exe/dll card now carries one info line between the username and the content, and pictures finally get the filename download link like every other format.
+
+### Added
+- **Picture metadata line** — when `pymediainfo` is present, picture cards show one line under the image: resolution + EXIF facts (ISO, shutter, F-number, focal length, camera model), e.g. `4080x2304 | ISO 50 | 1/325s | f/1.6 | 24mm | 22101316UG`. Server-rendered via a lazy `tb_media.photo_meta()` import, fail-soft: no lib or no EXIF → no line, no error. Covers inline images **and** the rasterised families (psd/tiff/tga/pcx/RAW/FITS) via the widened `?mediainfo=1` route guard (`PICTURE_EXTS`).
+- **Native media metadata line** — `.mp4/.webm/.m4v/.mov/.ogg/.oga/.mp3/.wav/.flac/.m4a/.opus/.aac` cards fetch `?mediainfo=1` from JS and show one line under the player: audio → codec, sample rate, channels, bitrate (e.g. `AC-3 48.0 Khz 2 ch 448k`); video → codec, resolution, bitrate. Empty response = no line, player untouched.
+- **exe/dll metadata line** — `_exe_info_line()` parses the PE VERSIONINFO block with pure stdlib (raw UTF-16 scan, no lib) and renders `v3.7.3.0 (product 3,7,3,0) | Audacity 3.7.3 Setup | Audacity`, same `?mediainfo=1` contract as media.
+- **Archive metadata line** — one facts line above the file tree: total files | raw→compressed % | method, per format best-effort (zip/tar/7z/rar/…), same `?mediainfo=1` contract.
+- **`.icl` support** — MS Installer icon library (an MS-CAB of DIBs); the biggest DIB entry wins and is re-packed as `.ico` and rasterised like any icon.
+- **2× icon rule** — ico/exe(icl) icons render at 2× only when the 2× box fits inside the card; the big-card zoom re-renders with the larger card box.
+- **Filename download link on picture cards** — `📄 name` link under the image, identical to every other format (server render and JS render in lockstep); the hover ⬇ icon stays.
+- **`mediainfo` config switch** — default `1`; set `"mediainfo": 0` to deactivate the facts line everywhere (media, pictures, archives, exe/dll).
+
+### Changed
+- **Meta-line position unification** — exactly one line between the username and the content on ALL formats: media above the player, pictures above the picture, exe/dll/ico/icl/wmf above the raster; fail-soft with no "no metadata for this file" text (JS hides empty metas).
+- **ico/exe CSS flex-wrap fix** — the meta line sits above the icon, not beside it (slot no longer flex-rows the two).
+- **DLL icon via `ExtractAssociatedIcon`** — `_gdi_rasterize` now routes `.dll` through the PowerShell `Icon.ExtractAssociatedIcon` path (Explorer-style shell/icon-cache) instead of `FromFile`, which rejects DLLs; DLLs without their own icon get the shell default, exactly like Explorer. The raw `.rsrc` scan stays first for the exe branch (Audacity keeps its biggest icon).
+- **`tb_media.photo_meta()`** — new entry point with its own cache key; General-track snake_case attrs only, never raises, one-time server warning when the lib is missing.
+- **`tb_media.meta()` enrichment** — `kind` parameter; audio facts now include sample rate and channels alongside bitrate.
+
+## [3.0.0RC4] - 2026-12-27
+
+The full extraction RC — every heavy-lib renderer is now a plugin and both distribution zips ship next to the code. Core `app.py` drops 6929 → 6363 lines; the zero-dependency contract is untouched (plugins lazy-import their libs, nothing loads at startup, `file_preview: 0` stays inert).
+
+### Added
+- **Seven more plugins** — `tb_7z` (lazy `py7zr`), `tb_rar` (lazy `rarfile`), `tb_libarchive` (lazy `libarchive`), `tb_raw` (lazy `rawpy`, camera RAW `.nef`/`.cr2`/`.nrw`/…), `tb_fits` (Bayer demosaic + asinh pipeline, numpy fast path with pure-python fallback), `tb_media` (metadata line + ffmpeg transcode) — plus a shared `archive_core.py` helper the three archive plugins reuse. ODF stays in the core (stdlib-only); the 2.9.0 fork keeps the full FITS parameter set.
+- **`plugins.zip` (32.1 MB)** — the pre-built plugin pack: all 23 plugin wheels/deps, the `libarchive` DLL, and a `THIRD_PARTY_LICENSES.txt` at the root covering every shipped component (rarfile = ISC, pymediainfo = MIT, py7zr/pyppmd/pybcj/pyinflate64/pymultivolumefile = LGPL, libarchive python glue = GPL-2.0 / DLL = BSD-2).
+- **`plugins_ffmpeg.zip` (38.6 MB)** — the optional media pack: one GPL (gyan) `ffmpeg.exe` with its `LICENSE.txt` and `SOURCE.txt`; dropped into `_plugins/_libs/ffmpeg/` it is found without a PATH install.
+
+### Changed
+- **ffmpeg discovery chain in `tb_media`** — PATH → `_plugins/_libs/ffmpeg/ffmpeg.exe` → lazy `static_ffmpeg` wheel; the old `_media_encode` method and its `shutil` import are gone from the core, the `/media/` route and `?mediainfo=1` gate dispatch through the plugin map like every other listing.
+- **`plugins.json` repositioned** — it is the *source-route* manifest (links only, no redistribution, the pip-fetch path for source/Linus-style installs), complementary to the zips, not a license replacement.
+
 ## [3.0.0RC3] - 2026-12-27
 
 Plugin architecture RC — the first step of the compact-core plan from `PLUGIN_IDEAS.md`: preview code for heavy-lib formats moves out of `app.py` into `tiltboard/_plugins/tb_*.py` modules. The core keeps the zero-dependency contract; libraries stay host-installed and are lazy-imported *inside* the plugin, so nothing extra loads at startup.
