@@ -86,11 +86,17 @@ def meta(real: str, name: str) -> str:
 
 
 def find_ffmpeg(name: str):
-    """v3.0.0RC2 detection (moved from core in RC4): ffmpeg on PATH first, then
-    the static-ffmpeg wheel (lazy import; the wheel ships a full static binary).
-    Returns the binary path, or None with a warning - the caller then lets the
-    card stay metadata + download."""
+    """v3.0.0RC4 detection chain: ffmpeg on PATH first, then the optional
+    plugins_ffmpeg.zip bundle (_plugins/_libs/ffmpeg/ - no import, just a path
+    check, so the zero-dependency contract holds), then the static-ffmpeg wheel
+    (lazy import; the wheel ships a full static binary). Returns the binary
+    path, or None with a warning - the caller then lets the card stay metadata
+    + download."""
     ff = shutil.which("ffmpeg")
+    if not ff:
+        bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_libs", "ffmpeg", name + ".exe")
+        if os.path.isfile(bundled):
+            ff = bundled
     if not ff:
         try:
             from static_ffmpeg import run as _sf_run
