@@ -721,6 +721,36 @@ _MEDIA_ENC_LOCK = threading.Lock()   # v3.0.0RC2: guards the .part.webm lock-fil
 
 
 # ---------------------------------------------------------------------------
+# v3.0.0 plugin-pack bootstrap - drop plugins.zip / plugins_ffmpeg.zip next to
+# the app (exe or source) and the FIRST start unpacks them into _plugins/ and
+# deletes the zip; no manual unzipping. Both packs are flat-rooted: everything
+# inside lands directly under _plugins/ (tb_*.py glue + wheels from plugins.zip,
+# _libs/ffmpeg/ffmpeg.exe + LICENSE/SOURCE from plugins_ffmpeg.zip). Idempotent:
+# only acts while a pack zip still sits next to the app, and a failed extraction
+# keeps its zip so the next start retries.
+# ---------------------------------------------------------------------------
+_PLUGIN_PACKS = ("plugins.zip", "plugins_ffmpeg.zip")
+
+def _unpack_plugin_packs():
+    for pack in _PLUGIN_PACKS:
+        src = os.path.join(BASE_DIR, pack)
+        if not os.path.isfile(src):
+            continue
+        try:
+            os.makedirs(PLUGIN_DIR, exist_ok=True)
+            with zipfile.ZipFile(src) as zf:
+                zf.extractall(PLUGIN_DIR)
+        except (OSError, zipfile.BadZipFile) as e:
+            log.warning("%s unpack into %s failed (%s) - zip kept, next start retries", pack, PLUGIN_DIR, e)
+            continue
+        try:
+            os.remove(src)
+        except OSError as e:
+            log.warning("%s unpacked but could not be removed: %s", pack, e)
+        log.info("%s unpacked into %s - zip removed, plugins ready", pack, PLUGIN_DIR)
+
+
+# ---------------------------------------------------------------------------
 # v3.0.0RC3 plugin registry - per-format preview plugins in tiltboard/_plugins/
 #
 # A plugin is a thin tb_<fmt>.py module exposing SUPPORTS = [".ext", ...] and
@@ -7186,6 +7216,7 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 def main():
+    _unpack_plugin_packs()  # v3.0.0: plugins.zip / plugins_ffmpeg.zip next to the app -> unpack into _plugins/, delete the zip
     backfill_line_ids()  # v2.0.0 sync: stable-ID backfill + _id_seq seed (idempotent, always runs)
     restore_posts()
     if SYNC_REMOTE:  # v2.0.0 active side - start the sync daemon before serving

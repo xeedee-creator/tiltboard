@@ -16,6 +16,7 @@ The wide-format release. Seven RCs in one day, one arc: **video/audio preview**,
 ### Notes
 - **Versions 2.9.0 (fork)** stays as the frozen astrophotographer edition with the full FITS parameter set; 3.0.0 keeps only the tuned base FIT(S) workflow — no config knobs needed.
 - **Distribution:** tiny core (source or exe, native previews only) + optional plugin packs; `plugins.json` is the source-route manifest (links, no redistribution).
+- **Automatic plugin unpack** — drop `plugins.zip` and/or `plugins_ffmpeg.zip` next to the exe (or `app.py`) and the first start unpacks each into `_plugins/` and deletes the zip; a failed unpack keeps its zip so the next start retries. No manual unzipping, ever.
 - The full RC-by-RC detail is in the blocks below.
 
 ## [3.0.0RC7] - 2026-12-27
