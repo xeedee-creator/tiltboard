@@ -42,6 +42,11 @@ logo/
 # The standalone binary is published as a GitHub Release asset only, not in the repo.
 tiltboard.exe
 
+# Extracted plugin runtime payload - shipped inside plugins.zip / plugins_ffmpeg.zip
+# and unpacked at startup. Only the tb_*.py plugin sources stay tracked; the
+# third-party lib folders (PIL, numpy, lxml, ...) are never committed.
+/_plugins/
+
 # Agent tooling and session state - local only, never committed.
 __harness_agent__/
 SESSION_STATE.md
