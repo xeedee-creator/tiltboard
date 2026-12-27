@@ -16,6 +16,7 @@ _cache/
 
 # Logs and local test leftovers (dev server, probes, one-off scripts)
 *.log
+*.log.*
 /tiltboard.log.bak*
 dev.out
 dev.err
