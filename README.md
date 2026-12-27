@@ -198,6 +198,7 @@ Both run modes also write an application log to **tiltboard.log** next to the ap
 | `slow_upload`      | slow-network upload switch; paperclip uploads slice ~256 kB, failed chunks retry every ~30 s                               | `0`                              |
 | `debug`            | extended logging switch; `1` logs every action with its parameters and chat.txt line indexes                               | `0`                              |
 | `server_1_sync`    | passive board to mirror, e.g. `http://10.1.1.2:8000`; set only on the active side (see [Sync](#sync-server-to-server))     | sync off                         |
+| `server_2_sync`    | reserved second mirror slot (mirrored in code, not wired yet)                                                              | sync off                         |
 | `sync_token`       | shared secret for the sync handshake; must be identical on both machines                                                   | no token gate                    |
 | `pass_supervisor`  | top tier, non-empty: alone may delete any tilt or an `fa:` post (full-access keeps posting/move but loses its own deletes) | no third tier                    |
 | `pass_full_access` | password granting full access (post, delete, rate); empty/unset = no login anywhere                                        | auth off                         |

@@ -10,7 +10,10 @@
   "mediainfo": 1,
   "slow_upload": 0,
   "pass_supervisor": "",
-  "pass_full_access": "pivo",
+  "pass_full_access": "",
   "pass_read_only": "",
+  "server_1_sync": "",
+  "server_2_sync": "",
+  "sync_token": "",
   "debug": 0
 }

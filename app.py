@@ -1614,6 +1614,8 @@ def ensure_default_config() -> None:
                 payload = {"host": "0.0.0.0", "port": 8000, "data_folder": "",
                            "rows": DEFAULT_ROWS, "columns": DEFAULT_COLUMNS,
                            "style": "classic", "slow_upload": 0,
+                           # v2.0.0: optional repo-sync peer - "" keeps single-server mode
+                           "server_1_sync": "", "server_2_sync": "", "sync_token": "",
                            "debug": 0,
                            # v2.1.0: optional password auth - empty values keep the board fully open
                            "pass_full_access": "", "pass_read_only": "",
