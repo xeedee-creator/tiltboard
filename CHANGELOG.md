@@ -2,6 +2,18 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0RC7] - 2026-12-27
+
+The highlight-polish RC — a richer syntax-highlight palette on every code-ish format, `.eml` readability fixes, and a more visible attach button.
+
+### Added
+- **Richer syntax-highlight palette** — highlighting is no longer style-bound to ~3 colors: comment = ink-55 italic, keyword = accent-600, string = `#c9823d`, number = `#d15b6a`, function = `#a06fd6`, attribute/variable = `#3fa8b8`. All six are `color-mix`'d with `var(--tb-ink)` so every theme (light or dark) keeps readable contrast. Covers all highlighted formats — scripts, json, xml and friends, plus the merged `.md` style (old header font-sizes + colors restored).
+- **`.eml` full content on the big card** — `fillFullContent` re-creates the mail iframe with `?eml=1&full=1`, so the 20-line cap on the plain-text fallback lifts on the big card (mails with an html part were never truncated; the param only touches the text path).
+
+### Changed
+- **`.eml` font size** — the rendered mail doc (header table + body) goes 12/13px → 20px: 10px effective on the small card (matching the text contract) and a comfortable 20px on the big card, in line with the other text formats. The parse-failure fallback doc matches.
+- **Attach (📎) button** — icon font-size 16 → 19px; the thin paperclip glyph was barely visible between the smiley and Post. Height stays 42px so the composer row stays flush.
+
 ## [3.0.0RC6] - 2026-12-27
 
 The preview-hygiene RC — `file_preview: 0` finally means *no previews at all*, `.eml` mail gets a pretty rendered view, and every icon-bearing format (exe/dll/ico/icl) now shows the **biggest** embedded icon instead of whatever the first extractor happened to return.

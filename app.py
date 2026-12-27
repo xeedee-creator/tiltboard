@@ -176,7 +176,8 @@ def _init_logging() -> logging.Logger:
 
 
 log = _init_logging()
-VERSION = "3.0.0RC6"  # v3.0.0RC6: file_preview:0 kills all previews, .eml pretty mail view, ICL/PE/ico biggest-icon-first rendering
+VERSION = "3.0.0RC7"  # v3.0.0RC7: richer Prism token palette - constant hues (red/violet/teal/amber) ink-blended per theme on top of the accent/ink contract;
+#                  v3.0.0RC6: file_preview:0 kills all previews, .eml pretty mail view, ICL/PE/ico biggest-icon-first rendering
 #                  v2.1.6: no pass_read_only + full password set -> visitors without a cookie
 #                  browse in read-only mode instead of the login dialog; the settings Login
 #                  button upgrades them to a full session with pass_full_access;
@@ -864,9 +865,12 @@ def _eml_listing(real: str, name: str, full: bool = False) -> bytes:
                     % ("%d attachment%s" % (len(atts), "" if len(atts) == 1 else "s"), rows))
 
     return (b"<!doctype html><html><head><meta charset=utf-8>" + _TB_FRAME_GLUE + b"</head>"
-            b"<body style=\"margin:0;background:transparent;color:inherit\">"
-            b"<table style=\"border-collapse:collapse;font-size:12px;margin-bottom:10px\">%s</table>"
-            b"<div style=\"font-size:13px;line-height:1.45;word-break:break-word\">%s%s</div></body></html>"
+            b"<body style=\"margin:0;background:transparent;color:inherit;font-size:20px\">"
+            b"<table style=\"border-collapse:collapse;font-size:20px;margin-bottom:10px\">%s</table>"
+            b"<div style=\"font-size:20px;line-height:1.45;word-break:break-word\">%s%s</div></body></html>"
+            # v3.0.0RC7: the doc carries its OWN base size (20px) instead of 12/13px - the small-card
+            # iframe's zoom:.5 lands it on the 10px text contract exactly, and the big card's zoom:1
+            # shows it at 20px, which reads bigger than the 12px mono text per the same contract
             % (hdr.encode("utf-8"), body_html.encode("utf-8"), att_html.encode("utf-8")))
 
 
@@ -3477,6 +3481,14 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
         }
         continue;
       }
+      if (t === "eml") {   // v3.0.0RC7: re-create the iframe with full=1 so the text-fallback's 20-line cap lifts on the big card (html-part mails are whole by nature - full only touches the plain-text path); the cloned iframe's ?eml=1 src would keep the cap, and the big-card CSS rule matches any iframe by descendant selector, so no extra styling is needed
+        var ef = document.createElement("iframe");
+        ef.sandbox = "allow-scripts";                       // same opaque-origin contract as renderEml; the doc's own glue (theme + user-select) rides along from the route
+        ef.src = url + (url.includes("?") ? "&" : "?") + "eml=1&full=1";
+        slot.textContent = "";
+        slot.appendChild(ef);
+        continue;
+      }
       if (!(t === "text" || t === "archive" || t === "code" || t === "markdown")) continue;   // v2.7RC6 fix: code + markdown both hold raw source in <pre> and re-fetch the FULL file through the same Range path as plain text (md was never fetched here before - its big card stayed trimmed to ~20 lines, breaking the v2.6rc2 full-content contract)
       let pre = slot.querySelector("pre");
       (async () => {
@@ -4301,8 +4313,8 @@ html.tb-loaded body { visibility: visible; }
 #settingsBox .hint { margin: 0; flex-basis: 100%; width: 100%; opacity: .65; font-size: 12px; }
 .hidden { display: none !important; }
 /* attachment affordances shared by every theme (visuals live in the stylesheets) */
-button#attachBtn { flex: none; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 16px;
-  border: 1px solid var(--line, #ccc); background: var(--field, #fff); color: inherit; }
+button#attachBtn { flex: none; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 19px;
+  border: 1px solid var(--line, #ccc); background: var(--field, #fff); color: inherit; }  /* v3.0.0RC7: 16 -> 19px (+~19%) - the thin paperclip glyph was barely visible between smiley and Post */
 button#attachBtn:hover { transform: scale(1.12); transition: transform .15s; }
 .msg-wrap { position: relative; display: block; flex: 1; min-width: 0; }
 /* v1.17.x: every composer child gets one exact line height, so the text box,
@@ -4553,20 +4565,25 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .preview-slot[data-type="markdown"] .md-rendered code { color: color-mix(in srgb, var(--tb-accent) 55%, var(--tb-ink)); background: none; font-size: .92em; }   /* inline code gets the string-tint without a background box that would clash with dark themes */
 .preview-slot[data-type="markdown"] .md-rendered blockquote { opacity: .7; font-style: italic; border-left: 2px solid var(--tb-accent); padding-left: .6em; margin-left: 0; }   /* quotes fade like comment tokens do on source - same .55-ish family, kept readable */
 .preview-slot[data-type="markdown"] .md-tail { opacity: .7; font-size: .9em; margin-top: .4em; }
+/* v3.0.0RC7: richer token palette - Prism/IDE convention (comments muted, strings amber, keywords blue-violet, numbers red, functions violet, attrs/vars teal) mapped onto Tiltboard's theme contract. Theme hues stay on structural tokens (keyword/tag=accent, string=accent tint, comment=ink-55); constant hues (red/violet/cyan/amber) join in, each blended with var(--tb-ink) via color-mix so ONE constant value self-adapts to both polarities: dark themes lift toward light ink, light themes deepen toward dark ink. Older browsers without color-mix keep the plain-ink fallback lines. */
 .preview-slot .token.comment, .preview-slot .token.prolog, .preview-slot .token.doctype,
 .preview-slot .token.cdata { color: var(--tb-ink); opacity: .55; font-style: italic; }
-.preview-slot .token.punctuation, .preview-slot .token.operator { color: inherit; opacity: .7; }
+.preview-slot .token.punctuation { color: inherit; opacity: .75; }
+.preview-slot .token.operator { color: color-mix(in srgb, #c98a3d 70%, var(--tb-ink)); }
 .preview-slot .token.keyword, .preview-slot .token.tag, .preview-slot .token.atrule,
 .preview-slot .token.important { color: var(--tb-accent); font-weight: 600; }
 .preview-slot .token.string, .preview-slot .token.char, .preview-slot .token.attr-value,
 .preview-slot .token.url { color: var(--tb-ink); }
 .preview-slot .token.string, .preview-slot .token.char, .preview-slot .token.attr-value,
-.preview-slot .token.url { color: color-mix(in srgb, var(--tb-accent) 55%, var(--tb-ink)); }   /* modern browsers tint strings toward the accent; older ones keep the plain ink line above */
+.preview-slot .token.url { color: color-mix(in srgb, #c9823d 72%, var(--tb-ink)); }   /* strings: classic editor amber, ink-blended per theme; no-color-mix browsers keep the plain ink line above */
 .preview-slot .token.number, .preview-slot .token.boolean, .preview-slot .token.null,
-.preview-slot .token.constant, .preview-slot .token.symbol { color: inherit; font-weight: 600; }
+.preview-slot .token.constant, .preview-slot .token.symbol { color: color-mix(in srgb, #d15b6a 78%, var(--tb-ink)); font-weight: 600; }   /* numbers/constants: rose-red constant */
 .preview-slot .token.function, .preview-slot .token.class-name, .preview-slot .token.builtin,
-.preview-slot .token.title { color: var(--tb-ink); text-decoration: underline;
-  text-underline-offset: 2px; }
+.preview-slot .token.title { color: color-mix(in srgb, #a06fd6 80%, var(--tb-ink)); font-weight: 600; }   /* functions/types: violet constant, replaces the old underline */
+.preview-slot .token.attr-name, .preview-slot .token.property, .preview-slot .token.variable,
+.preview-slot .token.selector, .preview-slot .token.decorator, .preview-slot .token.annotation,
+.preview-slot .token.namespace { color: color-mix(in srgb, #3fa8b8 78%, var(--tb-ink)); }   /* names/props/vars: teal constant */
+.preview-slot .token.regex, .preview-slot .token.escape { color: color-mix(in srgb, #d15b6a 55%, #c9823d 45%); font-weight: 600; }   /* regex/escapes: red-amber blend, no ink mix needed - mid-tone both themes */
 /* xlsx preview: SheetJS renders a real <table> - compact grid, clipped on both sides like text */
 .preview-slot[data-type="excel"] { max-height: 420px; overflow: hidden; }
 .preview-slot select.xlsheetpick { font-size: 11px; padding: 2px 4px; width: 100%; box-sizing: border-box; margin-bottom: 6px; }   /* v2.7RC7 unscoped on purpose - both the xlsx picker fillFullContent builds in-browser and the ODS workbook select the server splices into office_text fragments live under .preview-slot, so one rule styles both pickers identically; theme ink inherited (no hardcoded colour) so both polarities stay clean */
@@ -5228,7 +5245,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     log.warning("eml preview of %s failed: %s", name, e)
                     eml_doc = (b"<!doctype html><meta charset=utf-8><body style=\"background:transparent;color:inherit\">"
-                               b"<pre style=\"white-space:pre-wrap;margin:0;font:12px monospace\">%s</pre>"
+                               b"<pre style=\"white-space:pre-wrap;margin:0;font:20px monospace\">%s</pre>"
                                % html.escape("eml preview failed (%s) - download below" % e).encode())
                 self._send(200, eml_doc, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"})
                 return
