@@ -91,8 +91,8 @@ Every attachment type has a preview strategy; anything unlisted falls back to th
 | HTML                              | sandboxed inline preview of the document                                                                            |
 | RTF                               | canvas rendering via rtfjs                                                                                          |
 | WMF                               | server-side rasterized to PNG (PowerShell GDI+), then shown                                                         |
-| `.ico` / `.exe` / `.dll` / `.icl` | PE VERSIONINFO facts line + biggest embedded icon (ICONDIR/.rsrc scan first), centered (2× only when it fits the card) |
-| E-mail `.eml`                     | pretty mail view - header block, html/plain body, attachment list (stdlib `email`, sandboxed iframe)                 |
+| `.ico` / `.exe` / `.dll` / `.icl` | PE VERSIONINFO facts line + biggest embedded icon (ICONDIR/.rsrc first), centered (2× only when it fits the card)   |
+| E-mail `.eml`                     | pretty mail view - header block, html/plain body, attachment list (stdlib `email`, iframe)                          |
 | `.zip` / `.tar`                   | file tree as `├─`/`└─` rows (max 20), stdlib zipfile/tarfile                                                        |
 | `.7z` / `.rar`                    | entry listing via lazy py7zr/rarfile import, DLL fallback                                                           |
 | `.cab` / `.iso`                   | entry tree via pinned `_libs/` libarchive DLL (ctypes)                                                              |
@@ -208,8 +208,8 @@ Both run modes also write an application log to **tiltboard.log** next to the ap
 | `pass_full_access` | password granting full access (post, delete, rate); empty/unset = no login anywhere                                        | auth off                         |
 | `pass_read_only`   | optional second password: read, download and rate only; posting/deleting is server-locked for its holders                  | ignored alone                    |
 | `rotation`         | card tilt switch - `0` = every card stays flat (zero angle) while its hover/post animations still run                      | `1`                              |
-| `file_preview`     | in-card content rendering switch - `0` = no previews at all (incl. native images), only meta line + download link           | `1` (on by default)              |
-| `mediainfo`        | facts-line switch - `0` = no metadata line on media/picture/archive cards (duration, codec, resolution, EXIF, archive stats) | `1` (on by default)              |
+| `file_preview`     | in-card content render switch - `0` = no previews at all (incl. native images), only meta line + download link             | `1` (on by default)              |
+| `mediainfo`        | facts-line switch - `0` = no metadata line on media/picture/archive cards (duration, codec, resolution, EXIF, stats)       | `1` (on by default)              |
 
 Out-of-range or non-numeric grid values fall back to the defaults (a warning is printed at startup). Pre-1.7.0 configs keep working: a legacy `max_tilts` key is read as `rows`.
 
@@ -227,7 +227,7 @@ Out-of-range or non-numeric grid values fall back to the defaults (a warning is 
 
 **Plugin distribution (two zips).** For the exe route, two packs are dropped next to the exe and unpacked automatically on the first start (the zip is deleted afterwards): **`plugins.zip`** (~32 MB) — all plugin wheels/deps plus the `libarchive` DLL, with a `THIRD_PARTY_LICENSES.txt` at the root listing every shipped component and its license; and the optional **`plugins_ffmpeg.zip`** (~39 MB) — one GPL `ffmpeg.exe` with its license and source pointers, for people without ffmpeg on PATH who want the media previews. A `plugins.json` manifest is the *source-route* counterpart (links only, fetched via pip — no redistribution), not a replacement for the zips; the full distribution sketch lives in [PLUGIN_IDEAS.md](PLUGIN_IDEAS.md).
 
-**Astronomy FITS tuning (`fits_config.json`).** The `.fit` / `.fits` preview pipeline (Bayer demosaic, black point, asinh stretch, green balance, grain smoothing, …) has 14 tuning knobs that live in their own `fits_config.json` next to `config.json` instead of the main config — a missing file is auto-written with the working baseline, and a stray `fits_*` key left in `config.json` is superseded per key. Every parameter, the baseline table and the edit workflow (restart + clear `_cache/fits/`) are documented in **[FITS_CONFIG.md](FITS_CONFIG.md)**.
+**Astronomy FITS tuning (2.9.0 fork, internal).** The `.fit` / `.fits` preview pipeline (Bayer demosaic, black point, asinh stretch, green balance, grain smoothing, …) was fine-tuned in an internal **2.9.0 fork** whose 14 tuning knobs lived in a separate `fits_config.json` (documented in a local `FITS_CONFIG.md`) — that fork is not distributed; 3.0.0 keeps only the tuned base FIT(S) workflow with no config knobs. The fork may return later as a standalone plugin with its own `fits_config.json` for fine tuning.
 
 ## Optional header (header.html)
 

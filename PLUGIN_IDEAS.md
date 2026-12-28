@@ -1,8 +1,14 @@
-# Tiltboard — Footprint & Plugin Ideas (design notes, NOT implemented)
+# Tiltboard — Footprint & Plugin design notes (historical ADR)
 
-> Status: **frozen for discussion** after 3.0.0RC2. The question that started it:
+> Status: **implemented** in 3.0.0, kept as design rationale. The question that started it:
 > Tiltboard is meant to be a compact file-share/chat/bulletin board, but 2.x + 3.0
 > previews grew it. Is v3.0.0 allowed to be big, or should parts be plugins/downloads?
+>
+> **Answer shipped:** neither proposal verbatim — 3.0.0 distributes `plugins.zip` +
+> optional `plugins_ffmpeg.zip` (gitignored, built into `dist/`); the frozen exe
+> auto-extracts them next to itself on first run and deletes the zips. Core stays
+> zero-dependency; `"file_preview": 0` keeps the pure-stdlib bulletin board. The
+> measurements and license matrix below remain the reference for any future plugin.
 
 ## Measured library breakdown (2026-12-26, on-disk, Py 3.12 site-packages)
 
@@ -24,7 +30,7 @@
 - 3.0's *new* weight is really only media: pymediainfo 11MB + ffmpeg. 2.x stack was already ~28MB.
 - pymediainfo/lxml exceed the 5MB rule on-disk; under it if measured by wheel download size.
 
-## Proposal 1 — tiers + plugin folder (source distribution)
+## Proposal 1 — tiers + plugin folder (source distribution) *(superseded by zip-extract model)*
 
 - `"file_preview"`: `0` = off (pure stdlib bulletin) · `1` = files tier (2.x set) · `2` = + media.
 - `tiltboard/_plugins/` — gitignored drop-target; app.py does one `sys.path.insert(0, …)` at startup.
@@ -39,7 +45,7 @@
   All are runtime imports in separate modules → two-works reading holds. (Verify via METADATA.)
 - Effort: `--plugins` CLI + sys.path ≈ 60–80 lines; tier gating ≈ 30; manifest ≈ 40 JSON lines.
 
-## Proposal 2 — compiled portable releases (end users, no installation)
+## Proposal 2 — compiled portable releases (end users, no installation) *(lite/full two-exe idea; shipped as one exe + optional zips)*
 
 Two exes, one spec (`TB_FULL=1` env flag switches hiddenimports), same tag:
 
@@ -58,11 +64,11 @@ Catches (all known PyInstaller):
 6. Unsigned big exe → SmartScreen/AV false positives; code-signing cert optional.
 7. Version drift: both build from same commit; only spec differs.
 
-## Open decisions (user, next time)
+## Open decisions — resolved in 3.0.0
 
-- [ ] Tiers 0/1/2 semantics — approve?
-- [ ] `_plugins/` folder model vs keep pip-into-host-Python?
-- [ ] Vendored libarchive.dll: move to `_plugins/` or stay in `_libs/` as documented manual drop?
-- [ ] static-ffmpeg: bundle in full exe / PATH-only with download hint / opt-in fetch?
-- [ ] numpy: excluded from exes (agreed direction) — confirm.
-- [ ] Which release assets 3.0.0 actually ships (lite+full+src? just full?).
+- [x] Tiers 0/1/2 semantics → not adopted; `"file_preview": 0/1` + `"mediainfo": 0/1` instead, media via optional `plugins_ffmpeg.zip`.
+- [x] `_plugins/` folder model → yes; exe extracts `plugins.zip` next to itself on first run, then deletes it. Devs drop `tb_*.py` plugins into `_plugins/` (gitignored).
+- [x] Vendored libarchive.dll → shipped inside `plugins.zip` (no manual `_libs/` drop needed).
+- [x] static-ffmpeg → separate optional `plugins_ffmpeg.zip` (for users without ffmpeg on PATH); dev machine uses PATH ffmpeg. 3-tier detection: PATH → bundled → metadata-only card.
+- [x] numpy → excluded; FITS rasterizer is pure-python (2.8.0 decision held).
+- [x] Release assets → one portable exe + `plugins.zip` (files previews) + `plugins_ffmpeg.zip` (media); put all in one folder and run the exe — done.

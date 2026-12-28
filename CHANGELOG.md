@@ -4,7 +4,7 @@ All notable changes to Tiltboard are documented here. Format follows [Keep a Cha
 
 ## [3.0.0] - 2026-12-27
 
-The wide-format release. Seven RCs in one day, one arc: **video/audio preview**, a **plugin architecture** that keeps the core zero-dependency, **metadata lines** on every informative format, **`.eml` mail**, and a **richer highlight palette**. The compact bulletin board of 2.x is now a full-preview board — without ever losing its zero-dependency contract: every heavy lib is lazy-imported, every missing lib or plugin degrades to one honest card line, and `"file_preview": 0` still silences everything.
+The wide-format release. Eight RCs in one day, one arc: **video/audio preview**, a **plugin architecture** that keeps the core zero-dependency, **metadata lines** on every informative format, **`.eml` mail**, a **richer highlight palette**, and the **big-card scroll + ffmpeg-detection fixes**. The compact bulletin board of 2.x is now a full-preview board — without ever losing its zero-dependency contract: every heavy lib is lazy-imported, every missing lib or plugin degrades to one honest card line, and `"file_preview": 0` still silences everything.
 
 ### The 3.0.0 arc
 - **RC1–RC2 — media.** Native `<video>`/`<audio>` previews (mp4, webm, m4v, mov, mp3, wav, ogg, flac, …) with honest degradation; `pymediainfo` facts line for the rest (avi, mkv, wma, mpg); ffmpeg webm transcode pipeline (threaded, `.part` + 503 polling, HTTP Range 206 seeking, audio downmix, auth-park self-heal, big-card time carry-over from the small card).
@@ -12,12 +12,24 @@ The wide-format release. Seven RCs in one day, one arc: **video/audio preview**,
 - **RC5 — metadata.** One facts line between username and content on pictures (EXIF), native media, archives (files | ratio | method) and exe/dll (VERSIONINFO); `mediainfo` config switch; filename download link on picture cards; 2× icon rule.
 - **RC6 — hygiene.** `file_preview: 0` is total (native images included, meta line ellipsized at card edge); `.eml` pretty mail view (stdlib `email`, zero deps); non-CAB `.icl` DIB-scan; exe/dll/ico icon pipelines reordered biggest-icon-first.
 - **RC7 — polish.** Six-token `color-mix` highlight palette readable on every theme; `.eml` 20px font + full content on the big card; attach button 16 → 19px.
+- **RC8 — fixes.** Big-card scroll fix (html/eml no longer truncated — full document reachable on any window size); ffmpeg detection hardened to an honest 3-tier warning listing every tried path, and the bundled-exe path fixed (`ffmpeg.exe`, not the video's own filename) — a machine with no ffmpeg on PATH now transcodes straight from `plugins_ffmpeg.zip`.
 
 ### Notes
 - **Versions 2.9.0 (fork)** stays as the frozen astrophotographer edition with the full FITS parameter set; 3.0.0 keeps only the tuned base FIT(S) workflow — no config knobs needed.
 - **Distribution:** tiny core (source or exe, native previews only) + optional plugin packs; `plugins.json` is the source-route manifest (links, no redistribution).
 - **Automatic plugin unpack** — drop `plugins.zip` and/or `plugins_ffmpeg.zip` next to the exe (or `app.py`) and the first start unpacks each into `_plugins/` and deletes the zip; a failed unpack keeps its zip so the next start retries. No manual unzipping, ever.
 - The full RC-by-RC detail is in the blocks below.
+
+## [3.0.0RC8] - 2026-12-27
+
+The final-fix RC — big-card scrolling and the bundled-ffmpeg detection, both found by real-world testing on a second machine.
+
+### Fixed
+- **Big-card scroll truncation** — html (and the `.eml` text path) on the big card lost the tail of the document on smaller windows: the iframe height was capped to the *small*-card measure. The full document is now reachable by scroll on any window size (the same fix pattern `.eml` already had).
+- **ffmpeg detection (2 bugs)** — the frozen-exe fallback looked for the bundled ffmpeg only relative to `__file__` (empty next to an exe) and then built the path from the *video's* filename instead of `ffmpeg.exe`. `find_ffmpeg()` now also checks `_plugins/_libs/ffmpeg/ffmpeg.exe` next to `sys.executable`, and a failure logs one honest warning listing all three tiers with exact paths: `PATH | <plugin dirs> | static_ffmpeg (reason)`. Verified on a second PC with no ffmpeg anywhere — mkv transcodes from the bundle.
+
+### Changed
+- **Distribution zips live in `dist/`** — `plugins.zip` / `plugins_ffmpeg.zip` and the built exe are kept under the gitignored `dist/` folder; the exe auto-extracts either zip found next to it on first start and deletes it afterwards.
 
 ## [3.0.0RC7] - 2026-12-27
 
