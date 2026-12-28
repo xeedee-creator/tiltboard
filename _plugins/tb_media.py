@@ -235,9 +235,11 @@ def find_ffmpeg(name: str):
     ff = shutil.which("ffmpeg")
     tried = ["PATH"]
     if not ff:
-        cands = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "_libs", "ffmpeg", name + ".exe")]
+        # RC8b: the bundled binary is always ffmpeg.exe - the video's name was
+        # wrongly used here, so the bundle never matched ("<video>.exe")
+        cands = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "_libs", "ffmpeg", "ffmpeg.exe")]
         if getattr(sys, "frozen", False):   # frozen: also look next to the exe itself
-            cands.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "_plugins", "_libs", "ffmpeg", name + ".exe"))
+            cands.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "_plugins", "_libs", "ffmpeg", "ffmpeg.exe"))
         for bundled in cands:
             tried.append(bundled)
             if os.path.isfile(bundled):
