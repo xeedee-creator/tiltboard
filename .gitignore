@@ -51,6 +51,5 @@ tiltboard.exe
 __harness_agent__/
 SESSION_STATE.md
 
-# 2.9.0 fork only - FITS fine-tuning, not part of 3.0.0 (local only)
+# 2.9.0 fork only - FITS fine-tuning runtime side file (docs stay tracked)
 fits_config.json
-FITS_CONFIG.md
