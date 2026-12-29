@@ -1606,6 +1606,7 @@ def load_config() -> dict:
         log.warning("'pass_supervisor' without 'pass_full_access' - the board stays open; anonymous posts/moves but only the supervisor can delete")
     if pass_sup and pass_sup == pass_full:
         log.warning("'pass_supervisor' identical to 'pass_full_access' - supervisor role wins for that password")
+    robot = str(raw.get("robot", "") or "").strip()       # v3.1.0: non-empty -> daemon posts cards for files dropped into the data folder
     return {"host": host, "port": port, "data_folder": data_folder,
             "rows": rows, "columns": columns, "style": style, "slow_upload": low,
             "server_1_sync": server_1, "server_2_sync": server_2, "sync_token": token,
@@ -1614,6 +1615,7 @@ def load_config() -> dict:
             "rotation": rotation,
             "file_preview": file_preview,
             "mediainfo": mediainfo,
+            "robot": robot,
             "pass_supervisor": pass_sup}
 
 
@@ -1688,6 +1690,8 @@ PAGE_SIZE = ROWS * COLUMNS  # default page size; visitors may override via cooki
 _chat_lock = threading.Lock()
 SYNC_REMOTE = CONFIG["server_1_sync"]   # "" -> pure single-server mode, zero overhead
 SYNC_TOKEN = CONFIG["sync_token"]       # both servers must hold the same string
+ROBOT_NAME = CONFIG["robot"]            # v3.1.0: "" -> watcher off; name -> posts/tombstones cards for files dropped into DATA_FOLDER
+_ROBOT_TICK = 5.0                       # v3.1.0: data-folder poll interval (user-approved)
 # v2.6RC1: config switches that gate rendering (defaults above keep today's behaviour when keys are missing)
 ROTATION_OFF = CONFIG["rotation"] == 0            # "rotation": 0 -> every card renders at 0deg; --tilt CSS animations untouched
 FILE_PREVIEW = CONFIG["file_preview"] != 0        # "file_preview": 0 -> cards keep the download link only (pre-v2.4)
@@ -1749,6 +1753,7 @@ def _login_ok(password: str) -> str | None:
 # v2.0.0: every local chat.txt commit (post/rate/delete) wakes the sync worker via
 # _sync_dirty() so a change is mirrored within one tick instead of waiting out ~3 s.
 _sync_wake = threading.Event()
+_robot_wake = threading.Event()  # v3.1.0: robot's own wake event - sharing _sync_wake made the two waiters steal each other's wakeups (tick took 2x the interval)
 _pending_actions = queue.Queue()  # (action, payload) tuples the worker forwards before each poll
 
 
@@ -6278,6 +6283,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/rate":      # v1.23.0: tilt rating, one vote per visitor
             self._handle_rate()
             return
+        if parsed.path == "/edit":      # v3.1.0: robot tombstone rewrite (forwarded from the active board)
+            self._handle_edit()
+            return
         if parsed.path == "/upload/init":       # v1.16.0: chunked upload of big attachments - streamed, constant RAM
             self._upload_init()
             return
@@ -6485,6 +6493,80 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:  # an abandoned name simply stays on disk
                 log.warning("could not remove partial upload %r: %s", real, e)
         self._send(200, json.dumps({"ok": True}).encode())
+
+    def _handle_edit(self):
+        """POST /edit - v3.1.0: apply a robot tombstone rewrite forwarded from the active board.
+
+        The peer sends {line_id, text}; we find our own chat.txt line by its ID token and swap
+        its content (ID token + position preserved). The old attachment is already gone from the
+        data folder (that deletion is what triggered the tombstone), but a passive board may
+        still hold a local copy, so we unlink it when no surviving line names it (fix-B pattern).
+        Peer auth arrives via X-Tiltboard-Pass; no supervisor check - a rewrite is not a delete."""
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            req = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            line_id, text = str(req.get("line_id", "")), str(req.get("text", ""))
+            if not line_id or not text:
+                raise ValueError("missing line_id/text")
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, json.dumps({"ok": False, "error": "bad request"}).encode())
+            return
+        old_attach = None
+        try:
+            with _chat_lock:  # whole read-modify-write of chat.txt atomized (same pattern as /delete)
+                with open(CHAT_PATH, encoding="utf-8") as f:
+                    lines = [ln.rstrip("\n") for ln in f]
+                idx = None
+                for i, ln in enumerate(lines):
+                    m = LINE_ID_RE.search(ln)
+                    if m and m.group(0)[1:] == line_id:
+                        idx = i + 1
+                        break
+                if idx is None:
+                    self._send(404, json.dumps({"ok": False, "error": "line not found"}).encode(),
+                               {"Content-Type": "application/json"})
+                    return
+                raw = lines[idx - 1]
+                am = ATTACH_RE.search(_strip_line_id(raw)[0])
+                if am:
+                    old_attach = am.group(1).rstrip("/").rsplit("/", 1)[-1]
+                id_m = LINE_ID_RE.search(raw)
+                lines[idx - 1] = text + (id_m.group(0) if id_m else "")  # keep the ID token; position unchanged
+                with open(CHAT_PATH, "w", encoding="utf-8") as f:
+                    for ln in lines:  # every other line is preserved byte-for-byte
+                        if ln.strip():
+                            f.write(ln + "\n")
+        except OSError as e:
+            self._send(500, json.dumps({"ok": False, "error": str(e)}).encode())
+            return
+        try:  # keep the in-memory store consistent until the page reloads
+            for p in POSTS:
+                if p.get("id") == line_id:
+                    m2 = RATING_RE.search(text)
+                    p["text"] = text[:m2.start()].rstrip() if m2 else text
+                    if m2:
+                        p["rating"] = [int(g) for g in m2.groups()]
+                    p.pop("attach", None)
+                    break
+        except Exception:  # cache only; chat.txt is the source of truth
+            pass
+        if old_attach:  # unlink a leftover local copy unless another line still names it
+            try:
+                with open(CHAT_PATH, encoding="utf-8") as f:
+                    rest = [ln.rstrip("\n") for ln in f]
+                keep_name = old_attach.lower()
+                still = any((a := ATTACH_RE.search(_strip_line_id(ln2)[0])) and
+                            unquote(a.group(1).rstrip("/").rsplit("/", 1)[-1].lower()) == keep_name
+                            for ln2 in rest)
+                if not still:
+                    fpath = os.path.join(DATA_FOLDER, old_attach)
+                    if os.path.isfile(fpath):
+                        os.remove(fpath)
+                        log.info("edit: unlinked orphaned attachment %s", fpath)
+            except OSError:
+                pass
+        log.info("edit: robot tombstone applied to line %s", line_id)
+        self._send(200, json.dumps({"ok": True}).encode(), {"Content-Type": "application/json"})
 
     def _handle_delete(self):
         """POST /delete - remove one tilt from chat.txt and its source file.
@@ -6862,6 +6944,8 @@ def _sync_forward(action: str, payload: dict) -> None:
     elif action == "swap":  # v2.2.0: forward the swap to a passive board's /swap
         body = {k: payload.get(k) for k in ("idA", "textA", "attachA",
                                             "idB", "textB", "attachB")}
+    elif action == "edit":  # v3.1.0: robot tombstone rewrite - no file to push (attachment already gone)
+        body = {"line_id": payload["lineID"], "text": payload["text"]}
     else:  # rate
         body = {"icon": payload.get("icon"), "text": payload["text"],
                 "attach": payload.get("attach")}
@@ -7229,6 +7313,163 @@ def _sync_worker() -> None:
             first_tick = False
 
 
+# ---------------------------------------------------------------------------
+# v3.1.0: Robot - a data-folder watcher. "robot": "Name" in config.json turns it on:
+# a daemon thread polls DATA_FOLDER (top level only, subfolders ignored) every 5 s.
+# A new stable file (size+mtime unchanged across one interval) that no chat.txt line
+# references gets posted as a card under that name; when the file is deleted from the
+# folder the robot rewrites its OWN line in place into a tombstone ("- file removed at
+# <datetime>") so the record stays until a supervisor deletes the card manually.
+# The first scan after (re)start only baselines the folder - a data dir that is already
+# full of files posts nothing.
+# ---------------------------------------------------------------------------
+def _robot_referenced_names() -> set[str]:
+    """Lowercased attachment basenames named by any current chat.txt line."""
+    names: set[str] = set()
+    try:
+        with open(CHAT_PATH, encoding="utf-8") as f:
+            for ln in f:
+                am = ATTACH_RE.search(_strip_line_id(ln)[0])
+                if am:
+                    names.add(unquote(am.group(1).rstrip("/").rsplit("/", 1)[-1]).lower())
+    except OSError:
+        pass
+    return names
+
+
+def _robot_folder_names() -> set[str]:
+    """Top-level filenames of DATA_FOLDER (subfolders ignored)."""
+    out: set[str] = set()
+    try:
+        with os.scandir(DATA_FOLDER) as it:
+            for ent in it:
+                try:
+                    if ent.is_file():
+                        out.add(ent.name)
+                except OSError:
+                    continue
+    except OSError as e:
+        log.debug("robot: scandir failed: %s", e)
+    return out
+
+
+def _robot_tombstone(idx: int, name: str) -> None:
+    """Rewrite chat.txt line idx (1-based) in place: the robot's file:// tail becomes a
+    tombstone comment. The line's ID token, any rating tail and its position survive; the
+    attachment file is already gone from the folder, so nothing to unlink. Caller holds
+    _chat_lock; the whole-file rewrite follows the _handle_delete pattern (os.replace)."""
+    with open(CHAT_PATH, encoding="utf-8") as f:
+        lines = [ln.rstrip("\n") for ln in f]
+    if not (1 <= idx <= len(lines)):
+        return
+    raw = lines[idx - 1]
+    base, _seq = _strip_line_id(raw)
+    m = ATTACH_RE.search(base)
+    if not m:  # already tombstoned (or no attachment) - nothing to do
+        return
+    head = base[:m.start()].rstrip()          # "Robot: name" (+ rating tail if present)
+    rm = RATING_RE.search(head)
+    stamp = time.strftime("%Y-%m-%d %H:%M")
+    if rm:  # a rated card keeps its rating tail at the very end of the line
+        text = head[:rm.start()].rstrip() + " - file removed at " + stamp + rm.group(0)
+    else:
+        text = head + " - file removed at " + stamp
+    lines[idx - 1] = text + raw[m.end():]     # raw[m.end():] carries the trailing ID token
+    tmp = CHAT_PATH + ".robot.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            for ln in lines:
+                if ln.strip():
+                    fh.write(ln + "\n")
+        os.replace(tmp, CHAT_PATH)
+    except OSError as e:
+        log.warning("robot tombstone rewrite failed for %r: %s", name, e)
+        return
+    lid_m = LINE_ID_RE.search(raw)
+    lid = lid_m.group(0)[1:] if lid_m else None
+    try:  # keep the in-memory cache consistent until the next reload
+        for p in POSTS:
+            if lid and p.get("id") == lid:
+                m2 = RATING_RE.search(text)
+                p["text"] = text[:m2.start()].rstrip() if m2 else text
+                if m2:
+                    p["rating"] = [int(g) for g in m2.groups()]
+                p.pop("attach", None)
+                break
+    except Exception:  # cache only; chat.txt is the source of truth
+        pass
+    log.info("robot: %r removed from data folder - tombstoned chat.txt line %d", name, idx)
+    _sync_dirty()  # v3.1.0: the rewrite must reach a passive board too
+    _pending_actions.put(("edit", {"lineID": lid, "text": text}))
+
+
+def _robot_worker() -> None:
+    log.info("robot started: watching %s as '%s' every %ds", DATA_FOLDER, ROBOT_NAME, int(_ROBOT_TICK))
+    baseline: set[str] | None = None   # first scan records the folder, posts nothing
+    seen: dict[str, tuple[int, int]] = {}  # name -> (size, mtime) from the previous scan
+    while True:
+        _robot_wake.wait(timeout=_ROBOT_TICK)
+        _robot_wake.clear()
+        try:
+            folder = _robot_folder_names()
+            if baseline is None:
+                baseline = folder
+                for name in folder:
+                    try:
+                        st = os.stat(os.path.join(DATA_FOLDER, name))
+                        seen[name] = (st.st_size, st.st_mtime)
+                    except OSError:
+                        pass
+                log.info("robot baseline: %d file(s) in folder - nothing posted", len(baseline))
+                continue
+            referenced = _robot_referenced_names()
+            # 1) new files: unchanged across one full interval -> post a card as ROBOT_NAME
+            for name in sorted(folder - baseline):
+                if name in referenced:
+                    baseline.add(name)  # already has a card (human-posted or robot's own)
+                    continue
+                try:
+                    st = os.stat(os.path.join(DATA_FOLDER, name))
+                except OSError:
+                    baseline.add(name)  # vanished before we could post it - forget it
+                    continue
+                prev = seen.get(name)
+                if prev is None or (st.st_size, st.st_mtime) != prev:
+                    seen[name] = (st.st_size, st.st_mtime)  # first sighting or still changing - re-observe
+                    continue  # stays OUTSIDE baseline -> next tick it is still "new" and gets its 2nd sighting
+                add_post(ROBOT_NAME + ": " + name, stored_name=name)
+                _sync_dirty()
+                _pending_actions.put(("post", {"text": ROBOT_NAME + ": " + name, "attach": name}))
+                log.info("robot: new file posted as card: %s", name)
+                baseline.add(name)
+            baseline &= folder  # forget vanished files (they may re-appear and count as new again)
+            seen = {name: seen[name] for name in folder if name in seen}
+            # 2) vanished files: tombstone only the robot's OWN dangling lines
+            with _chat_lock:  # one lock for the scan + rewrite, same as post/delete/rate
+                try:
+                    with open(CHAT_PATH, encoding="utf-8") as f:
+                        raws = [ln.rstrip("\n") for ln in f if ln.strip()]
+                except OSError:
+                    raws = []
+                for i, raw in enumerate(raws, start=1):
+                    base, _seq = _strip_line_id(raw)
+                    am = ATTACH_RE.search(base)
+                    if not am:
+                        continue
+                    disp, _path = split_line(raw)
+                    dm = RATING_RE.search(disp)
+                    if dm:
+                        disp = disp[:dm.start()].rstrip()
+                    if not disp.startswith(ROBOT_NAME + ":"):
+                        continue  # a human's line that happens to reference a gone file - leave it
+                    fname = unquote(am.group(1).rstrip("/").rsplit("/", 1)[-1])
+                    if fname in folder:
+                        continue  # file is back - leave the card alone
+                    _robot_tombstone(i, fname)
+        except Exception as e:
+            log.warning("robot tick error (retrying next tick): %s", e)
+
+
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
     """v2.6rc2: a client vanishing mid-response (tab closed, or dblclick-close killing an in-flight ?preview=1 fetch)
        used to dump a full WinError 10053/10054 traceback per request - normal socket noise on a LAN board, not a fault."""
@@ -7247,6 +7488,8 @@ def main():
         if not AUTH_FULL:  # v2.1.0: a password-protected peer will refuse our uncredentialed sync calls
             log.warning("server_1_sync set but pass_full_access empty - "
                         "a password-protected peer board will reject this server's sync")
+    if ROBOT_NAME:  # v3.1.0: data-folder watcher (runs on active and passive boards alike)
+        threading.Thread(target=_robot_worker, name="tiltboard-robot", daemon=True).start()
     try:
         server = QuietThreadingHTTPServer((HOST, PORT), Handler)
     except OSError as e:  # port already in use etc. - record it instead of dying silently

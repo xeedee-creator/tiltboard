@@ -2,6 +2,21 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-29
+
+### Added
+- **Data-folder robot** - optional background watcher thread. New config key `"robot"`: when it holds a name (e.g. `"robot": "MyRobotName"`), a daemon thread polls the data folder every 5 s and posts every new, stable file (size + mtime unchanged for one interval) as a chat card from that virtual user, in the same format as a real post. Subfolders are ignored; a first scan after (re)start only records the baseline and posts nothing.
+- **Tombstones (in-place)** - when a file is deleted from the data folder, the robot rewrites its own card, replacing the `file://...` tail with `" - file removed at YYYY-MM-DD HH:MM"` (rating tail and line ID are preserved); the supervisor deletes tombstone cards manually.
+- **Sync support** - robot posts and tombstone rewrites propagate to a passive board via the sync `edit` action, like any other user action.
+- Zero dependencies: plain `os.scandir` polling + per-thread wake events, no watchdog library.
+
+### Tests (T1-T7, all pass)
+- T1 drop -> post, T2 delete -> tombstone, T3 restart mid-flight (baseline re-absorbs, no duplicate post), T4 already-full folder, T5 ghost file (drop + delete within one tick), T6 rated card tombstone (rating tail survives), T7 two-board sync (post + tombstone forwarded).
+- Bug found by T1 and fixed: the new-file loop re-observed a file and then the unconditional baseline re-assignment swallowed it before it was ever posted; the baseline is now updated per file.
+
+### Changed
+- `config.json` sample: new `"robot": ""` key (empty/missing = robot off, same as pre-3.1).
+
 ## [3.0.0] - 2026-12-27
 
 The wide-format release. Eight RCs in one day, one arc: **video/audio preview**, a **plugin architecture** that keeps the core zero-dependency, **metadata lines** on every informative format, **`.eml` mail**, a **richer highlight palette**, and the **big-card scroll + ffmpeg-detection fixes**. The compact bulletin board of 2.x is now a full-preview board — without ever losing its zero-dependency contract: every heavy lib is lazy-imported, every missing lib or plugin degrades to one honest card line, and `"file_preview": 0` still silences everything.

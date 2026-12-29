@@ -210,6 +210,7 @@ Both run modes also write an application log to **tiltboard.log** next to the ap
 | `rotation`         | card tilt switch - `0` = every card stays flat (zero angle) while its hover/post animations still run                      | `1`                              |
 | `file_preview`     | in-card content render switch - `0` = no previews at all (incl. native images), only meta line + download link             | `1` (on by default)              |
 | `mediainfo`        | facts-line switch - `0` = no metadata line on media/picture/archive cards (duration, codec, resolution, EXIF, stats)       | `1` (on by default)              |
+| `robot`            | data-folder robot - name of the virtual user that watches the data folder and posts new files as its cards                 | "" (off)                         |
 
 Out-of-range or non-numeric grid values fall back to the defaults (a warning is printed at startup). Pre-1.7.0 configs keep working: a legacy `max_tilts` key is read as `rows`.
 
@@ -228,6 +229,8 @@ Out-of-range or non-numeric grid values fall back to the defaults (a warning is 
 **Plugin distribution (two zips).** For the exe route, two packs are dropped next to the exe and unpacked automatically on the first start (the zip is deleted afterwards): **`plugins.zip`** (~32 MB) — all plugin wheels/deps plus the `libarchive` DLL, with a `THIRD_PARTY_LICENSES.txt` at the root listing every shipped component and its license; and the optional **`plugins_ffmpeg.zip`** (~39 MB) — one GPL `ffmpeg.exe` with its license and source pointers, for people without ffmpeg on PATH who want the media previews. A `plugins.json` manifest is the *source-route* counterpart (links only, fetched via pip — no redistribution), not a replacement for the zips; the full distribution sketch lives in [PLUGIN_IDEAS.md](PLUGIN_IDEAS.md).
 
 **Astronomy FITS tuning (2.9.0 fork, internal).** The `.fit` / `.fits` preview pipeline (Bayer demosaic, black point, asinh stretch, green balance, grain smoothing, …) was fine-tuned in an internal **2.9.0 fork** whose 14 tuning knobs lived in a separate `fits_config.json` (documented in a local `FITS_CONFIG.md`) — that fork is not distributed; 3.0.0 keeps only the tuned base FIT(S) workflow with no config knobs. The fork may return later as a standalone plugin with its own `fits_config.json` for fine tuning.
+
+**Data-folder robot (`robot`).** Since v3.1.0 a background thread can watch the data folder for you: set `"robot": "MyRobotName"` and every file dropped into the data folder that is not yet on the board gets posted as a card from that user (5 s poll, top level only, subfolders ignored; a file must be stable — same size and mtime — for one interval before it is posted). When the file is deleted from the folder, the robot rewrites its own card in place, replacing the `file://…` link with ` - file removed at YYYY-MM-DD HH:MM`; a supervisor deletes such tombstone cards manually. The robot only ever touches cards it posted itself, and on a synced board its posts and tombstones propagate to the passive board like any other action. Empty or missing value = robot off (default).
 
 ## Optional header (header.html)
 
