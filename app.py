@@ -7317,9 +7317,10 @@ def _sync_worker() -> None:
 # v3.1.0: Robot - a data-folder watcher. "robot": "Name" in config.json turns it on:
 # a daemon thread polls DATA_FOLDER (top level only, subfolders ignored) every 5 s.
 # A new stable file (size+mtime unchanged across one interval) that no chat.txt line
-# references gets posted as a card under that name; when the file is deleted from the
-# folder the robot rewrites its OWN line in place into a tombstone ("- file removed at
-# <datetime>") so the record stays until a supervisor deletes the card manually.
+# references gets posted as a card under that name; when a referenced file is deleted from
+# the folder the robot rewrites that line in place into a tombstone ("file <name> removed
+# at <datetime>") - no matter WHO posted the card (the robot is the superadmin that may
+# rewrite anyone's line) - so the record stays until a supervisor deletes it manually.
 # The first scan after (re)start only baselines the folder - a data dir that is already
 # full of files posts nothing.
 # ---------------------------------------------------------------------------
@@ -7354,10 +7355,11 @@ def _robot_folder_names() -> set[str]:
 
 
 def _robot_tombstone(idx: int, name: str) -> None:
-    """Rewrite chat.txt line idx (1-based) in place: the robot's file:// tail becomes a
-    tombstone comment. The line's ID token, any rating tail and its position survive; the
-    attachment file is already gone from the folder, so nothing to unlink. Caller holds
-    _chat_lock; the whole-file rewrite follows the _handle_delete pattern (os.replace)."""
+    """Rewrite chat.txt line idx (1-based) in place: the file:// tail becomes a
+    tombstone comment "<author>: file <name> removed at <datetime>". The line's ID token,
+    any rating tail and its position survive; the attachment file is already gone from the
+    folder, so nothing to unlink. Caller holds _chat_lock; the whole-file rewrite follows
+    the _handle_delete pattern (os.replace)."""
     with open(CHAT_PATH, encoding="utf-8") as f:
         lines = [ln.rstrip("\n") for ln in f]
     if not (1 <= idx <= len(lines)):
@@ -7367,13 +7369,13 @@ def _robot_tombstone(idx: int, name: str) -> None:
     m = ATTACH_RE.search(base)
     if not m:  # already tombstoned (or no attachment) - nothing to do
         return
-    head = base[:m.start()].rstrip()          # "Robot: name" (+ rating tail if present)
+    head = base[:m.start()].rstrip()          # "author:" (+ rating tail if present)
     rm = RATING_RE.search(head)
     stamp = time.strftime("%Y-%m-%d %H:%M")
     if rm:  # a rated card keeps its rating tail at the very end of the line
-        text = head[:rm.start()].rstrip() + " - file removed at " + stamp + rm.group(0)
+        text = head[:rm.start()].rstrip() + " file " + name + " removed at " + stamp + rm.group(0)
     else:
-        text = head + " - file removed at " + stamp
+        text = head + " file " + name + " removed at " + stamp
     lines[idx - 1] = text + raw[m.end():]     # raw[m.end():] carries the trailing ID token
     tmp = CHAT_PATH + ".robot.tmp"
     try:
@@ -7444,7 +7446,8 @@ def _robot_worker() -> None:
                 baseline.add(name)
             baseline &= folder  # forget vanished files (they may re-appear and count as new again)
             seen = {name: seen[name] for name in folder if name in seen}
-            # 2) vanished files: tombstone only the robot's OWN dangling lines
+            # 2) vanished files: tombstone EVERY dangling file:// line, whoever posted it
+            # (v3.1.0: the robot is the superadmin - it may rewrite any user's line)
             with _chat_lock:  # one lock for the scan + rewrite, same as post/delete/rate
                 try:
                     with open(CHAT_PATH, encoding="utf-8") as f:
@@ -7456,15 +7459,15 @@ def _robot_worker() -> None:
                     am = ATTACH_RE.search(base)
                     if not am:
                         continue
-                    disp, _path = split_line(raw)
-                    dm = RATING_RE.search(disp)
-                    if dm:
-                        disp = disp[:dm.start()].rstrip()
-                    if not disp.startswith(ROBOT_NAME + ":"):
-                        continue  # a human's line that happens to reference a gone file - leave it
                     fname = unquote(am.group(1).rstrip("/").rsplit("/", 1)[-1])
                     if fname in folder:
                         continue  # file is back - leave the card alone
+                    ref = am.group(1)[len("file://"):]
+                    if "/" in ref or "\\" in ref:
+                        # absolute path (browser upload) - only tombstone when the file itself is gone;
+                        # a path living outside DATA_FOLDER must never be touched
+                        if os.path.isfile(unquote(ref)):
+                            continue
                     _robot_tombstone(i, fname)
         except Exception as e:
             log.warning("robot tick error (retrying next tick): %s", e)
