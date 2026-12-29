@@ -7324,6 +7324,10 @@ def _sync_worker() -> None:
 # The first scan after (re)start only baselines the folder - a data dir that is already
 # full of files posts nothing.
 # ---------------------------------------------------------------------------
+# a tombstoned robot line: "Admin: file <name> removed at <stamp>" (no file:// tail left)
+ROBOT_TOMB_RE = re.compile(r"file (\S+) removed at \d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+
+
 def _robot_referenced_names() -> set[str]:
     """Lowercased attachment basenames named by any current chat.txt line."""
     names: set[str] = set()
@@ -7405,6 +7409,45 @@ def _robot_tombstone(idx: int, name: str) -> None:
     _pending_actions.put(("edit", {"lineID": lid, "text": text}))
 
 
+def _robot_drop_line(idx: int, name: str) -> None:
+    """Delete chat.txt line idx (1-based) entirely. Used when a vanished file's dangling
+    line is the robot's OWN card (the robot posted it when the file appeared, so a
+    tombstone would be redundant - only human-posted lines get tombstoned). The rewrite
+    follows the _robot_tombstone pattern (os.replace); caller holds _chat_lock and
+    processes drops highest-index-first so remaining indices stay valid."""
+    with open(CHAT_PATH, encoding="utf-8") as f:
+        lines = [ln.rstrip("\n") for ln in f]
+    if not (1 <= idx <= len(lines)):
+        return
+    raw = lines[idx - 1]
+    base, _seq = _strip_line_id(raw)
+    lid_m = LINE_ID_RE.search(raw)
+    lid = lid_m.group(0)[1:] if lid_m else None
+    rm = RATING_RE.search(base)
+    text = base[:rm.start()].rstrip() if rm else base.rstrip()
+    lines.pop(idx - 1)
+    tmp = CHAT_PATH + ".robot.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            for ln in lines:
+                if ln.strip():
+                    fh.write(ln + "\n")
+        os.replace(tmp, CHAT_PATH)
+    except OSError as e:
+        log.warning("robot line drop failed for %r: %s", name, e)
+        return
+    try:  # keep the in-memory cache consistent until the next reload
+        for i, p in enumerate(POSTS):
+            if lid and p.get("id") == lid:
+                del POSTS[i]
+                break
+    except Exception:  # cache only; chat.txt is the source of truth
+        pass
+    log.info("robot: %r removed from data folder - dropped own card (chat.txt line %d)", name, idx)
+    _sync_dirty()  # the drop must reach a passive board too
+    _pending_actions.put(("delete", {"text": text, "attach": name}))
+
+
 def _robot_worker() -> None:
     log.info("robot started: watching %s as '%s' every %ds", DATA_FOLDER, ROBOT_NAME, int(_ROBOT_TICK))
     baseline: set[str] | None = None   # first scan records the folder, posts nothing
@@ -7447,16 +7490,27 @@ def _robot_worker() -> None:
             baseline &= folder  # forget vanished files (they may re-appear and count as new again)
             seen = {name: seen[name] for name in folder if name in seen}
             # 2) vanished files: tombstone EVERY dangling file:// line, whoever posted it
-            # (v3.1.0: the robot is the superadmin - it may rewrite any user's line)
+            # (v3.1.0: the robot is the superadmin - it may rewrite any user's line).
+            # Exception: the robot's OWN card for that file is dropped instead of
+            # tombstoned - a tombstone of its own post would be redundant.
             with _chat_lock:  # one lock for the scan + rewrite, same as post/delete/rate
                 try:
                     with open(CHAT_PATH, encoding="utf-8") as f:
                         raws = [ln.rstrip("\n") for ln in f if ln.strip()]
                 except OSError:
                     raws = []
+                drops: list[tuple[int, str]] = []
                 for i, raw in enumerate(raws, start=1):
                     base, _seq = _strip_line_id(raw)
                     am = ATTACH_RE.search(base)
+                    if not am and base.startswith(ROBOT_NAME + ":"):
+                        # a tombstoned robot line lost its file:// tail (ATTACH_RE no longer
+                        # matches) - still drop it: its tombstone is redundant with the
+                        # human's own tombstone (v3.1.0 legacy duplicate cleanup)
+                        tm = ROBOT_TOMB_RE.search(base)
+                        if tm:
+                            drops.append((i, tm.group(1)))
+                        continue
                     if not am:
                         continue
                     fname = unquote(am.group(1).rstrip("/").rsplit("/", 1)[-1])
@@ -7468,7 +7522,12 @@ def _robot_worker() -> None:
                         # a path living outside DATA_FOLDER must never be touched
                         if os.path.isfile(unquote(ref)):
                             continue
-                    _robot_tombstone(i, fname)
+                    if base.startswith(ROBOT_NAME + ":"):
+                        drops.append((i, fname))  # the robot's own card - drop it, no tombstone needed
+                    else:
+                        _robot_tombstone(i, fname)
+                for i, dname in sorted(drops, reverse=True):  # highest index first - indices stay valid
+                    _robot_drop_line(i, dname)
         except Exception as e:
             log.warning("robot tick error (retrying next tick): %s", e)
 

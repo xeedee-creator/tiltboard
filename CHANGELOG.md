@@ -8,11 +8,12 @@ All notable changes to Tiltboard are documented here. Format follows [Keep a Cha
 - **Data-folder robot** - optional background watcher thread. New config key `"robot"`: when it holds a name (e.g. `"robot": "MyRobotName"`), a daemon thread polls the data folder every 5 s and posts every new, stable file (size + mtime unchanged for one interval) as a chat card from that virtual user, in the same format as a real post. Subfolders are ignored; a first scan after (re)start only records the baseline and posts nothing.
 - **Tombstones (in-place)** - when a file is deleted from the data folder, the robot rewrites the card, replacing the `file://...` tail with `<author>: file <name> removed at YYYY-MM-DD HH:MM` (rating tail and line ID are preserved); the supervisor deletes tombstone cards manually.
 - **Robot = superadmin** - the tombstone scan no longer requires the line to be robot-posted: any user's dangling `file://` line is tombstoned (absolute-path links only when the file is genuinely gone); a live-test bug (human-posted line skipped, card stayed with a 404 attachment) is fixed.
+- **Robot drops its own card** - when a vanished file's dangling line is the robot's OWN post, it is deleted from chat.txt instead of tombstoned (a tombstone of the robot's own card would be a redundant duplicate); only human-posted lines get the tombstone. If only the robot had posted, the card is simply removed with no trace. Already-tombstoned legacy robot lines (whose `file://` tail was rewritten) are cleaned up by the same rule, even when no human line remains.
 - **Sync support** - robot posts and tombstone rewrites propagate to a passive board via the sync `edit` action, like any other user action.
 - Zero dependencies: plain `os.scandir` polling + per-thread wake events, no watchdog library.
 
-### Tests (T1-T8, all pass)
-- T1 drop -> post, T2 delete -> tombstone, T3 restart mid-flight (baseline re-absorbs, no duplicate post), T4 already-full folder, T5 ghost file (drop + delete within one tick), T6 rated card tombstone (rating tail survives), T7 two-board sync (post + tombstone forwarded), T8 live tombstone of a human-posted line (superadmin rewrite).
+### Tests (T1-T9, all pass)
+- T1 drop -> post, T2 delete -> tombstone, T3 restart mid-flight (baseline re-absorbs, no duplicate post), T4 already-full folder, T5 ghost file (drop + delete within one tick), T6 rated card tombstone (rating tail survives), T7 two-board sync (post + tombstone forwarded), T8 live tombstone of a human-posted line (superadmin rewrite), T9 robot drops its own card on delete (no tombstone) + legacy tombstoned robot line cleaned.
 - Bug found by T1 and fixed: the new-file loop re-observed a file and then the unconditional baseline re-assignment swallowed it before it was ever posted; the baseline is now updated per file.
 
 ### Changed
