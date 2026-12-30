@@ -229,7 +229,8 @@ PREVIEW_TYPES = {
     ".erf": "raw",          # Epson
     ".fit": "fits", ".fits": "fits",   # v2.8rc2: uncompressed astronomical FITS through our own ~50-line stdlib reader - zero install (no astropy, no numpy); compressed HDUs degrade honestly like any unreadable file
     ".dxf": "dxf",   # v2.8rc1: vendored dxf-viewer ESM bundle in libs/ (three.js included) - zero network, zero pip; .ai/.eps are deliberately NOT here - they are sniffed per file at card bake
-    ".txt": "text", ".log": "text", ".csv": "text", ".ini": "text", ".conf": "text",   # plain-text family stays uncoloured by contract
+    ".txt": "text", ".log": "text", ".ini": "text", ".conf": "text",   # plain-text family stays uncoloured by contract
+     ".csv": "csv",   # v3.2.0rc2: separator-sniffed grid (, ; TAB |) - renderCsv parses into a real <table>, the blanket grid CSS draws the solid cell borders
      ".eml": "eml",   # v3.0.0RC6: pretty mail view via the ?eml=1 route (sandboxed iframe, stdlib email only) - header block + html/plain body + attachment list
     ".c": "code", ".cc": "code", ".cpp": "code", ".cxx": "code", ".h": "code",   # v2.7RC6: Prism-highlighted source (renderCode) - .h rides the cpp grammar as its superset
     ".cs": "code", ".vb": "code", ".vbs": "code", ".bas": "code", ".java": "code", ".js": "code",
@@ -3452,7 +3453,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (zslot) {
       const t = zslot.dataset.type || "";
       const isDeck = /\.pptx(\?|$)/i.test(zslot.getAttribute("data-url") || "");   // v2.7RC1: .pptx decks are fixed-aspect canvas content like images - they stretch wide or their miniature geometry collapses to unreadable micro-text; odt/ods/odp office_text stays a narrow document
-      narrow = (t === "pdf" || t === "office" || (t === "office_text" && !isDeck) || t === "archive" || t === "markdown" || t === "rtf")   // v2.7RC1 tier A: formatted office previews are documents - they reflow to the nav-bar width like their docx siblings, never wide
+      narrow = (t === "pdf" || t === "office" || (t === "office_text" && !isDeck) || t === "archive" || t === "markdown" || t === "rtf" || t === "csv")   // v2.7RC1 tier A: formatted office previews are documents - they reflow to the nav-bar width like their docx siblings, never wide; v3.2.0rc2: csv grids are tables, same document contract
         || (t === "text" && ((zslot.querySelector("pre")?.textContent || "").split("\n").every((l) => l.length <= 80)))
         || (t === "code" && ((zslot.querySelector("pre")?.textContent || "").split("\n").every((l) => l.length <= 80)));   // v2.7RC6: source with short lines reads like a document - narrow variant, same rule as text
     } else if (clone.querySelector("img.preview, .attach-img")) narrow = false;   // v2.6rc2: image attachments carry no preview-slot - their picture IS the content, so gif/bmp etc. always zoom wide
@@ -3484,7 +3485,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (zslot) { const tt = zslot.dataset.type || "";
       const sps = getComputedStyle(zslot);
       const iw = Math.max(0, zslot.clientWidth - parseFloat(sps.paddingLeft || 0) - parseFloat(sps.paddingRight || 0));
-      if (tt === "text" || tt === "archive" || tt === "code") {   // mono family: /48 spans exactly on narrow; /90 = the same formula at ~53% on wide (floor() keeps every line from overflowing)
+      if (tt === "text" || tt === "archive" || tt === "code" || tt === "csv") {   // mono family: /48 spans exactly on narrow; /90 = the same formula at ~53% on wide (floor() keeps every line from overflowing); csv keeps the mono grid font so column edges stay aligned (v3.2.0rc2)
         zslot.style.setProperty("--tb-zs-fs", Math.max(10, Math.floor(iw / (narrow ? 48 : 90))) + "px");   // mono advance 0.6em -> 80ch == 48em of width on narrow; wide keeps the ratio, just smaller
       } else if (narrow && (tt === "office" || tt === "markdown" || tt === "office_text")) {   // reflow types never zoom wide by rule - the v2.6rc2 narrow-only reading-size bump is unchanged
         zslot.style.setProperty("--tb-zs-fs", Math.max(13, Math.floor(iw / 40)) + "px");   /* v2.6rc2: proportional body text ~0.5em advance -> /40; docx/odt reflow to the slot width (no bitmap to stretch), so a bigger reading size is the right fix - floor() keeps embedded <pre>/tables from overflowing */
@@ -3565,6 +3566,19 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
             /* v2.7RC1 final office_text zoom contract (user-verified iterations): NO transform scaling at all - wide pptx decks stretch to the full slot width through sldbox's own width:100% + container-type:inline-size (cqw fonts scale proportionally with zero blur), narrow ODT documents reflow and word-wrap at the card edge. The old sw-fixed layout + scale(k) miniature inflated a 400px deck to ~2.2x frame height on wide viewports - that was the scrollbar-running-past-the-document bug */
             slot.appendChild(d);   // plain flow: the fragment's own sldbox/aspect-ratio/cqw machinery owns every dimension from here on
           } catch (e) { console.warn("zoom full-content failed:", url, e); }   // fail soft: the card's trimmed preview stays visible
+        })();
+        continue;
+      }
+      if (t === "csv") {   // v3.2.0rc2: big card re-parses the stashed raw text uncapped - same srcEl-stash contract as excel's __tbXls; a stale clone without the stash re-fetches and re-sniffs, so it can never render empty
+        const CS = srcEl ? srcEl.querySelector(".preview-slot") : null;
+        const C = CS && CS.__tbCsv;
+        (async () => {
+          try {
+            let raw = C ? C.raw : await (await fetch(url)).text();
+            let sep = C ? C.sep : window.__tbCsvRender.sniff(raw);
+            if (!sep) return;   // not a grid after all - the cloned <pre> stays as-is
+            slot.innerHTML = window.__tbCsvRender.table(window.__tbCsvRender.parse(raw, sep));
+          } catch (e) { console.warn("csv full-content failed:", url, e); }   // fail soft: the capped clone stays visible
         })();
         continue;
       }
@@ -4175,13 +4189,77 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     pre.textContent = lines.join("\n") + (lines.length ? "…" : "");
     slot.appendChild(pre);
   }
-  async function renderText(slot) {                       // log / csv / ini / conf ... capped <pre>
+  async function renderText(slot) {                       // log / ini / conf ... capped <pre>
     var r = await fetch(slot.dataset.url);
     var lines = (await r.text()).split(/\r?\n/).slice(0, 20);   // first ~20 lines only
     slot.innerHTML = "";
     var pre = document.createElement("pre");              // monospace preview of the raw content
     pre.textContent = lines.join("\n") + (lines.length ? "…" : "");
     slot.appendChild(pre);
+  }
+  function csvParse(text, sep) {                          // v3.2.0rc2: minimal RFC4180-ish parser - quoted fields, "" escape, CRLF; no libs, one pass
+    var rows = [], row = [], cur = "", q = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      if (q) {
+        if (ch === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+        else cur += ch;
+      } else if (ch === '"' && cur === "") q = true;
+      else if (ch === sep) { row.push(cur); cur = ""; }
+      else if (ch === "\n") { row.push(cur); rows.push(row); row = []; cur = ""; }
+      else if (ch !== "\r") cur += ch;
+    }
+    if (cur !== "" || row.length) { row.push(cur); rows.push(row); }
+    return rows;
+  }
+  function csvSniff(text) {                               // count each candidate over the first 20 lines; most frequent wins, comma > ; > TAB > | on ties; 0 hits = "" (not a grid)
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);   // BOM: a UTF-16 file decoded as UTF-8 would leave 00 00 between bytes and no tab would ever count
+    var head = text.split(/\r?\n/).slice(0, 20).join("\n");
+    var best = "", bestN = 0;
+    [",", ";", "\t", "|"].forEach(function (sep) {
+      var n = head.split(sep).length - 1;
+      if (n > bestN) { bestN = n; best = sep; }
+    });
+    return best;
+  }
+  function csvTable(rows) {                               // the blanket .preview-slot table CSS draws the solid 1px cell borders; the csvgrid class swaps the collapsed outer edge for one fat 2px line (inner stays 1px)
+    var out = ["<table class=\"csvgrid\"><tbody>"];
+    for (var i = 0; i < rows.length; i++) {
+      out.push("<tr>");
+      for (var j = 0; j < rows[i].length; j++) out.push("<td>" + rows[i][j].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</td>");
+      out.push("</tr>");
+    }
+    out.push("</tbody></table>");
+    return out.join("");
+  }
+  function csvFitCols(rows, budget) {                     // v3.2.0rc2: small-card width fit - 10px mono is ~6px/char, each cell adds 12px padding + 2px borders; keep the left columns that fit the card, return a tail note for the dropped ones (big card re-parses the FULL grid from __tbCsv, this only trims the preview)
+    var bw = budget || 380, widths = [], cols = 0;
+    for (var i = 0; i < rows.length; i++)
+      for (var j = 0; j < rows[i].length; j++)
+        widths[j] = Math.max(widths[j] || 0, rows[i][j].length);
+    for (var j = 0; j < widths.length; j++) {
+      var need = widths[j] * 6 + 14;
+      if (cols && bw - need < 0) return { keep: widths.slice(0, j), dropped: widths.length - j };
+      bw -= need; cols++;
+    }
+    return { keep: widths, dropped: 0 };
+  }
+  async function renderCsv(slot) {                        // v3.2.0rc2: sniff the separator, parse into a real grid table - no separator found degrades to the old capped <pre>
+    var buf = await (await fetch(slot.dataset.url)).arrayBuffer();   // v3.2.0rc2: fetch().text() only knows UTF-8, so a UTF-16 file arrives as NUL-mangled garbage - detect the BOM on the raw bytes, decode with the right codec and slice the 2-byte BOM off (it was leaking into the first cell as two junk chars)
+    var raw;
+    if (buf.byteLength >= 2 && new Uint8Array(buf, 0, 2)[0] === 0xFF && new Uint8Array(buf, 0, 2)[1] === 0xFE) raw = new TextDecoder("utf-16le").decode(buf.slice(2));
+    else if (buf.byteLength >= 2 && new Uint8Array(buf, 0, 2)[0] === 0xFE && new Uint8Array(buf, 0, 2)[1] === 0xFF) raw = new TextDecoder("utf-16be").decode(buf.slice(2));
+    else raw = new TextDecoder().decode(buf);
+    var sep = csvSniff(raw);
+    if (!sep) { await renderText(slot); return; }
+    var rows = csvParse(raw, sep);
+    var fit = csvFitCols(rows, Math.max(200, (slot.clientWidth || 380) - 24));   // v3.2.0rc2: budget = the slot's own measured width minus padding, not a guessed 380 - wide cards keep more columns, narrow ones trim sooner
+    var shown = rows.slice(0, 20).map(function (r) { return r.slice(0, fit.keep.length); });
+    var html = csvTable(shown);
+    var t1 = fit.dropped ? fit.dropped + " more columns" : "", t2 = rows.length > 20 ? (rows.length - 20) + " more rows" : "";   // v3.2.0rc2: one compact tail line BELOW the table (outside the fat border), not two in-table rows
+    if (t1 || t2) html += '<div class="csvtail">… ' + (t1 ? (t2 ? t1 + " and " + t2 : t1) : t2) + " - double-click for the full grid</div>";
+    slot.__tbCsv = { raw: raw, sep: sep };                // raw+sep stashed on the LIVE source slot - the big card re-parses uncapped through the same contract as __tbXls (cloneNode strips properties, srcEl survives)
+    capBlocks(slot, html);
   }
   function renderIframe(slot) {                           // html file: sandbox="allow-scripts" - scripts run in an OPAQUE origin, zero parent escape
     var f = document.createElement("iframe");             // the spliced copy's own dblclick glue postMessages "tb-close" up (the only channel that crosses a sandboxed frame)
@@ -4383,6 +4461,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       else if (t === "psd" || t === "tiff" || t === "tga" || t === "pcx" || t === "raw" || t === "fits") renderRastPreview(slot);   // v2.8rc1+rc2: Pillow-rasterised bitmaps, camera RAW via lazy rawpy, and uncompressed FITS through the stdlib reader - one shared cached-PNG contract for all of them
       else if (t === "office_text") await renderOfficeText(slot);   // v2.7RC1: pptx + ODF text extract
       else if (t === "text") await renderText(slot);
+      else if (t === "csv") await renderCsv(slot);   // v3.2.0rc2: separator-sniffed grid table
       else if (t === "code") await renderCode(slot);   // v2.7RC6: Prism-highlighted source family
       else if (t === "html") renderIframe(slot);
       else if (t === "eml") renderEml(slot);   // v3.0.0RC6: pretty mail view - same iframe contract, ?eml=1 route
@@ -4411,7 +4490,8 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     for (var j = 0; j < metas.length; j++) tbFillMeta(metas[j]);
   }
   // v2.6rc2: the zoom viewer re-renders canvas-based previews into its clone - expose exactly that, nothing more
-  window.__tbZoomRender = { pdf: renderPdf, rtf: renderRtf, dxf: renderDxf };   // v2.8rc1: DXF re-renders full-size in the big card through the same canvas bridge
+  window.__tbZoomRender = { pdf: renderPdf, rtf: renderRtf, dxf: renderDxf };   // v2.8rc1: DXF re-renders full-size in the big card through the same canvas bri
+  window.__tbCsvRender = { parse: csvParse, sniff: csvSniff, table: csvTable };  // v3.2.0rc2 fix: the zoom IIFE's csv branch cannot see this IIFE's csv parsers (same wall that once broke renderExcel) - bridge them out so the big card re-parses the FULL grid instead of fail-softing to the capped clonedge
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();
   // v2.4.x: the live-update/search render() below replaces #board wholesale, so any
@@ -4726,6 +4806,8 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .preview-slot th, .preview-slot td { border: 1px solid rgba(128,128,128,.35); padding: 2px 6px;
   text-align: left; }
 .preview-slot[data-type="excel"] th, .preview-slot[data-type="excel"] td { border: none; }   /* v2.7RC3: the uniform fake grid dies for spreadsheets - renderExcel's inline styles draw the file's OWN border style per declared edge (solid/dashed/dotted/double, hair..thick); a borderless form like lekar_2015.xlsx stays lineless exactly as it looks in Excel */
+.preview-slot table.csvgrid { border: 2px solid rgba(128,128,128,.55); }   /* v3.2.0rc2: csv grid gets a fat outer frame - with border-collapse the table's own border replaces the 1px edges, so only the outer line thickens */
+.preview-slot .csvtail { font-size: 10px; opacity: .7; padding: 3px 2px 0; }   /* v3.2.0rc2: the "… N more columns and rows" hint sits below the fat border, one compact line */
 .preview-slot table.odsgrid td, .preview-slot table.odsgrid th { border: none; }   /* v2.7RC3b: the ODS table ships through the office_text slot - same contract as excel slots, the server-built inline styles draw the file's OWN fo:border edges and the blanket grid stays dead underneath */
 /* pdf.js paints into a fixed-size canvas - centre it inside its padded slot so the visible gap
    stays equal on both sides even when fit-to-width leaves slack */
@@ -4788,6 +4870,8 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 .tb-zoom-wrap .preview-slot { max-height: none !important; overflow: auto; max-width: 100%; }   /* wide tree lines h-scroll INSIDE the slot; many lines -> wrap v-scrolls */
 .tb-zoom-wrap .preview-slot[data-type="office_text"] { overflow: visible; }   /* v2.7RC1: ALL office_text variants (wide decks + narrow ODT documents) hand scroll ownership to .tb-zoom-inner - the slot's own auto rendered a second vertical bar beside it on big cards */
 .tb-zoom-wrap.tb-zoom-narrow .preview-slot { overflow-x: hidden; }        /* v2.6rc2: narrow variant = vertical scroll ONLY; oversized line ends clip at the card edge exactly like small cards do */
+.tb-zoom-wrap.tb-zoom-narrow .preview-slot[data-type="csv"] { overflow: auto; }   /* v3.2.0rc2: a csv grid is a table, not a document - the big card scrolls on BOTH axes instead of clipping the right columns */
+.tb-zoom-wrap .preview-slot table.csvgrid { width: max-content; min-width: 100%; }   /* v3.2.0rc2: columns keep their natural width in the big card - the slot scrolls sideways instead of squeezing 13 columns into the viewport */
 /* v2.6rc2: image attachments in the big card - the span becomes block so a photo can't ride an inline baseline, and every raster fits the card width (height follows its own aspect) instead of overflowing it or staying stuck at its natural size */
 .tb-zoom-wrap .attach-img { display: block; margin: 0 auto; max-width: 100%; }
 .tb-zoom-wrap img.preview { display: block; margin: 0 auto; width: 100%; height: auto; box-sizing: border-box; }   /* v2.8rc5: definite width, not just a max - the FITS smooth/gate pass renders big frames at half resolution (1928x1090 for a 3856x2180 sensor), and max-width only SHRINKS wider images, so the half-res PNG floated at its native size instead of filling the card; width:100% restores the v2.6rc2 "images always use the wide variant, stretched to the card" rule for every raster (browser upscale is smooth, aspect preserved by height:auto) */
