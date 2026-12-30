@@ -2,6 +2,19 @@
 
 All notable changes to Tiltboard are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-30
+
+### Added
+- **File size on cards** - every file-attachment card now shows the file size in brackets next to the filename: `📄 MyFile.txt (12.4 KB)` on the board, and the fuller shape `📄 MyFile.txt (12.4 KB | 30.12.2026 19:12)` on the big (double-click) card. The info is never part of the file link and never touches chat.txt - it is resolved at render time from `os.stat` on the data folder, so a renamed/moved/deleted file simply loses its suffix. Units follow the mediainfo convention (KB, MB, GB).
+- **Created + modified on the big card** - both timestamps are shown (`29.12.2026 18:40 | 29.12.2026 19:12`); when they are within 60 s of each other only one stamp is shown. (Windows ctime is a change-time, and mtime survives copies/sync - robot and `server_1_sync` re-rooted files alike.)
+- **Real creation date from embedded metadata** - a copied file gets ctime = copy time while mtime keeps the original's, so the fs stamps alone can read backwards ("created 29.12 → modified 21.12"). The label now prefers a creation date the file itself carries, extracted at render time (cached, fail-soft to the fs stamps): EXIF `DateTimeOriginal` (images), `dcterms:created` in OOXML `docProps/core.xml` (docx/xlsx/pptx), `meta:creation-date` in ODF `meta.xml` (odt/ods/odp/…), PDF `/CreationDate` D:stamp (incl. the `+01'00'` offset form) with an XMP `xmp:CreateDate` fallback, the COFF `TimeDateStamp` of the PE header (exe/dll - the link/build epoch, already UTC; zeroed or pre-2000 stamps are rejected so reproducible builds fall back to the fs stamps), RAW camera files (dng/cr2/cr3/nef/nrw/arw/orf/pef/rw2/raf/x3f/… - EXIF `DateTimeOriginal` for the TIFF-based ones, `encoded_date` via pymediainfo for the container-based ones like nrw/cr3/raf/x3f), and - when the pymediainfo plugin lib is present - `encoded_date` of the first media track (mp4/mkv/avi/mov/wma/…, UTC-normalised). When the modification is earlier than the creation (plain copied file, no embedded date) only the single earlier stamp is shown; the arrow form appears only when the file was genuinely modified after it was created.
+- **Culture-aware date-time, straight from the OS** - the stamp is formatted with the Windows short-date + short-time patterns via ctypes `GetDateFormatW`, so a cs-CZ board reads `30.12.2026 16:13` and an en-US board `12/30/2026 4:13 PM`, separator included. The DMY/MDY/YMD order is derived from the formatted string itself, not from `LOCALE_IDATE` - the API flag proved unreliable (it reported MDY on this cs-CZ machine whose actual pattern is DMY); per-order fallback separators (`.`, `/`, `-`) cover a failed API call.
+- **Robot tombstone, same stamp** - the v3.1.0 tombstone line (`file <name> removed at …`) now uses the same culture-aware format.
+- Both render paths carry it: the JS poller (`tbSetLabel`, all four label call sites) and the server-rendered initial HTML (same `data-size`/`data-mtime` attrs on the download link, so the zoom-clone re-label hook works with no-flash parity).
+
+### Fixed
+- DMY/MDY order bug introduced mid-cycle: order was taken from `LOCALE_IDATE` while the separator came from `GetDateFormatW` - on this cs-CZ machine the two disagreed and produced `12.29.2026`. Order is now parsed from the formatted string (today's day/month disambiguate; genuinely ambiguous day==month falls back to the API flag).
+
 ## [3.1.0] - 2026-12-29
 
 ### Added

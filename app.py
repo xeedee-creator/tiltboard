@@ -2038,9 +2038,22 @@ def describe_attach(local_path: str | None) -> dict | None:
     # v3.0.0RC6: "file_preview": 0 now also suppresses native image previews - is_image flips to False
     # here (the ONE place both the server renderer and the JS live-post re-render read), so pictures fall
     # through to the plain download link exactly like every other previewed format. No JS change needed.
+    # v3.2.0rc1: size + creation/modification times ride on the attach dict - both render paths (server HTML
+    # and JS) append them next to the filename label (small: "name (12.4 KB)", big card: "name (12.4 KB |
+    # 29.12.2026 19:12)" - one date when created == modified, arrow form when they differ). NOT part of the
+    # link and never stored in chat.txt - read from the filesystem at render time only, so a renamed/deleted
+    # file simply loses its info. Windows st_ctime IS the creation time (the POSIX change-time caveat only
+    # applies on Linux/macOS, where it degrades to the same value mtime carries anyway - harmless).
+    try:
+        st = os.stat(real)
+        size, mtime, ctime = st.st_size, int(st.st_mtime), int(st.st_ctime)
+    except OSError:
+        size, mtime, ctime = None, None, None
     return {"url": "/files/" + quote(name), "name": name,
             "is_image": FILE_PREVIEW and ext in IMAGE_EXTS, "preview": ptype,
-            "meta": _mediainfo_supported(ext, name)}   # v3.0.0RC6: the facts line survives file_preview:0 (mediainfo:1) - both degraded render paths fetch ?mediainfo=1 for it
+            "meta": _mediainfo_supported(ext, name),   # v3.0.0RC6: the facts line survives file_preview:0 (mediainfo:1) - both degraded render paths fetch ?mediainfo=1 for it
+            "size": size, "mtime": mtime, "ctime": ctime,   # v3.2.0rc1: None when the file vanished between check and stat
+            "created": _tb_created(real, ext, ctime)}   # v3.2.0rc1 round 7: real creation date from embedded metadata (EXIF/OOXML/ODF/PDF) - None when not found, JS then falls back to ctime
 
 
 # v1.16.2 - paperclip attachments ALWAYS upload chunk-by-chunk (see /upload/init,
@@ -2323,6 +2336,8 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
 window.DEFAULT_ROWS = __DEFAULT_ROWS__;
 window.DEFAULT_COLUMNS = __DEFAULT_COLUMNS__;
 window.SLOW_UPLOAD = __SLOW_UPLOAD__;
+window.TB_DT = "__TB_DT__";    // v3.2.0rc1 round 2: culture date order (MDY|DMY|YMD) from the OS locale - the card labels' tbDt() reads it
+window.TB_DSEP = "__TB_DSEP__";  // v3.2.0rc1 round 2: culture date separator ("." for cs-CZ, "/" or "-" for en-US)
 window.TB_RO = __RO_ROLE__;  // v2.1.0: read-only visitor - composer and delete crosses vanish
 window.TB_NODL = __NO_DEL__;  // v2.6RC1: supervisor mode - the delete cross is sup-session only (composer stays)
 if (window.TB_RO) { document.querySelectorAll(".composer, .del").forEach(function (el) { el.style.display = "none"; }); }
@@ -2718,7 +2733,56 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   const board = document.getElementById("board");
   let lastSig = "";
 
-  // v1.19.1: shared escape walk - lockstep with _fmt_loop()/format_text() on the server.
+  /* v3.2.0rc1: file info next to the filename label - one helper, two shapes: the small card shows
+     just the size ("name (12.4 KB)"), the big-card clone shows "name (12.4 KB | 29.12.2026 19:12)"
+     (two stamps with an arrow when creation and modification differ by more than a minute).
+     The label is rebuilt as a text node + one span, visible on the board too (round 2), so the info is
+     never part of the link text and never touches chat.txt. Date order/separator come from the OS
+     culture (window.TB_DT injected by the server) - same rule as the robot tombstone stamp. */
+  window.tbSetLabel = tbSetLabel;   // v3.2.0rc1: the zoom clone (separate IIFE) re-labels its copy with big=true via this bridge
+  function tbSetLabel(el, a, big) {
+    const name = a ? a.name : (el.getAttribute("data-fn") || "");
+    el.setAttribute("data-fn", name);
+    if (a) {   // v3.2.0rc1: ride size + both times on the link so the clone (and any future re-render) can rebuild the big-card label from attributes alone
+      if (a.size != null) el.setAttribute("data-size", a.size); else el.removeAttribute("data-size");
+      if (a.mtime != null) el.setAttribute("data-mtime", a.mtime); else el.removeAttribute("data-mtime");
+      if (a.ctime != null) el.setAttribute("data-ctime", a.ctime); else el.removeAttribute("data-ctime");
+      if (a.created != null) el.setAttribute("data-created", a.created); else el.removeAttribute("data-created");   // v3.2.0rc1 round 7: embedded creation date (EXIF/OOXML/ODF/PDF)
+    }
+    el.textContent = "\u{1F4C4} " + name;   // the link text itself stays clean - no info, no re-fetch needed
+    if (!a || a.size == null) return;
+    let info;
+    if (big) {
+      /* v3.2.0rc1 round 7: the arrow is only meaningful when the file was really modified after its
+         creation. a.created is the embedded creation date (EXIF/OOXML/ODF/PDF) when the file carries
+         one; otherwise fall back to fs ctime - and when mtime is EARLIER than that (a copied file:
+         ctime = copy time, mtime = original's) show only the modification, one stamp. */
+      let cre = a.created != null ? a.created : a.ctime;
+      if (cre != null && a.mtime != null && a.mtime < cre - 60) cre = a.mtime;   // v3.2.0rc1 round 7b: copied file - original mtime is earlier than the copy-time ctime, so the single stamp must be the modification, not the fallback
+      info = " (" + tbSize(a.size) + " | " + tbDt(cre != null ? cre : a.mtime);
+      if (cre != null && a.mtime != null && a.mtime - cre > 60)
+        info += " \u2192 " + tbDt(a.mtime);   // only when the file was modified later - one stamp is enough otherwise
+      info += ")";
+    } else {
+      info = " (" + tbSize(a.size) + ")";
+    }
+    const sp = document.createElement("span");
+    sp.className = "tb-finfo";   // round 2: visible on the board; the zoom clone re-labels the same span to the big shape
+    sp.textContent = info;
+    el.appendChild(sp);
+  }
+  function tbSize(n) {   // round 2: ONE unit convention (same KB/MB/GB + space as the mediainfo line), both shapes
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+    if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+    return n + " B";
+  }
+  function tbDt(epoch) {   // round 2: culture-aware stamp - window.TB_DT is "MDY"|"DMY"|"YMD" + TB_DSEP, injected from the OS locale by the server
+    const order = window.TB_DT || "YMD", sep = window.TB_DSEP || "-";
+    const d = new Date(epoch * 1000), p = (n) => String(n).padStart(2, "0");
+    const y = d.getFullYear(), m = p(d.getMonth() + 1), day = p(d.getDate());
+    const hm = p(d.getHours()) + ":" + p(d.getMinutes());
+    return (order === "MDY" ? m + sep + day + sep + y : order === "DMY" ? day + sep + m + sep + y : y + sep + m + sep + day) + " " + hm;  // round 2: MDY = 12/29/2026, DMY = 29.12.2026, YMD = 2026-12-29
+  }
   // DOM-safe by construction (element + text nodes only, no innerHTML). depth limits ~~
   // nesting to one level; any further paired ~~ stays literal. `stop` bounds a span's
   // content walk to its own closing pair - v1.19.1 fix: without it the recursive call ran
@@ -2873,7 +2937,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
           dli.href = post.attach.url;
           dli.download = post.attach.name;
           dli.className = "download";
-          dli.textContent = "\u{1F4C4} " + post.attach.name;
+          tbSetLabel(dli, post.attach, false);   // v3.2.0rc1: name + size suffix
           div.appendChild(dli);
         } else if (post.attach.preview) {              // v2.3.0: in-card preview + download link
           const slot = document.createElement("span");
@@ -2892,13 +2956,13 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
           const a = document.createElement("a");
           a.href = post.attach.url;
           a.className = "download";
-          a.textContent = "\u{1F4C4} " + post.attach.name;
+          tbSetLabel(a, post.attach, false);   // v3.2.0rc1: name + size suffix
           div.appendChild(a);
         } else {                                       // data file -> download link only
           const a = document.createElement("a");
           a.href = post.attach.url;
           a.className = "download";
-          a.textContent = "\u{1F4C4} " + post.attach.name;
+          tbSetLabel(a, post.attach, false);   // v3.2.0rc1: name + size suffix
           div.appendChild(span);
           div.appendChild(a);
         }
@@ -2907,7 +2971,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
           dl2.href = post.attach.url;                  // downloads with the original name
           dl2.download = post.attach.name;
           dl2.className = "download";
-          dl2.textContent = "\u{1F4C4} " + post.attach.name;
+          tbSetLabel(dl2, post.attach, false);   // v3.2.0rc1: name + size suffix
           div.appendChild(dl2);
         }
       } else div.appendChild(span);
@@ -3430,6 +3494,14 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     // controls - .del becomes a pure close button (hint changed), and rate buttons forward to the
     // source card's own buttons, which the board listener already handles end-to-end; the clone
     // ticks over instantly as feedback.
+    /* v3.2.0rc1: re-label every file link inside the clone with the BIG shape - size + mtime ride on the
+       link as data-attrs (set by tbSetLabel on the board), so no attach object needs to survive the clone. */
+    clone.querySelectorAll("a.download[data-fn]").forEach(function (el) {
+      const sz = el.getAttribute("data-size");
+      if (sz == null) return;
+      const cr = el.getAttribute("data-created");
+      window.tbSetLabel(el, { name: el.getAttribute("data-fn"), size: Number(sz), mtime: Number(el.getAttribute("data-mtime") || 0), ctime: Number(el.getAttribute("data-ctime") || 0), created: cr == null ? null : Number(cr) }, true);
+    });
     const xd = clone.querySelector(".del");
     if (xd) {
       xd.title = "Close preview";
@@ -3460,6 +3532,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
         setTimeout(() => { busy = false; if (zoomed && zoomed.wrap === wrap) wrap.style.pointerEvents = ""; }, 220);
       });
     });
+    if (narrow) clone.classList.add("tb-zoom-narrow");   // v3.2.0rc1: the clone must carry the narrow class too (the WRAP has it) or the server-rendered big-card label's (size | date) would stay hidden by the board rule
     fillFullContent(clone);                            // async un-trim of text / archive previews inside the clone
   }
 
@@ -4609,6 +4682,7 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .preview-slot > .tb-media-meta { margin-bottom: 8px; }   /* v3.0.0RC6: slot-internal meta (media/raster/archive/GDI) only had the 2px margin, while tilt-level metas ride the flex gap:8px - one rhythm everywhere, a real gap before the content */
 .tb-zoom-wrap .tb-media-meta { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; }   /* v3.0.0RC6: big card shows the COMPLETE facts line - wrap instead of ellipsis */
+.tb-finfo { display: inline; }   /* v3.2.0rc1 round 2: the (size) span rides INSIDE the clean download link and is visible on the board too; the big-card clone re-labels it to (size | date) via JS */
 .preview-slot[data-type="archive"] pre { line-height: 1.2; }   /* v2.7RC8b: zero leading (1) made box-drawing glyphs draw slightly into their neighbours' rows - this font paints them ~taller than the em-box, so a touch of clearance is mandatory; +20% is exactly +2px/line at the 10px card mono and lands between the old broken-gutter 1.5 and the overlapping 1 (unitless keeps big cards proportionally identical); text/code previews still ride their own reading rhythm untouched */
 /* markdown / docx previews share one slightly smaller font and a bottom cap - right side is
    clipped by the slot's own overflow rule above */
@@ -5007,6 +5081,204 @@ def format_text(raw: str) -> str:
     return "".join(out)
 
 
+def _tb_size_txt(n) -> str:   # v3.2.0rc1 round 2: ONE unit convention everywhere (same KB/MB/GB + space as the mediainfo line) - small and big card share it
+    if n >= 1048576: return f"{n / 1048576:.1f} MB"
+    if n >= 1024: return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+_TB_DT_CACHE: dict = {}   # v3.2.0rc1 round 2: culture date order/separator, resolved once from the OS locale
+
+
+def _tb_dt_order() -> tuple[str, str]:
+    """(date order, date separator) from the user's Windows locale, for the card labels and the robot
+    tombstone stamp alike. Order: GetLocaleInfoEx(NULL = user default) with LOCALE_IDATE (0x25) ->
+    0=MDY, 1=DMY, 2=YMD. Separator: GetDateFormatW (6-arg: LCID, DATE_SHORTDATE, SYSTEMTIME*, NULL
+    fmt, buf, len) formats today's short date per the user culture - e.g. "29.12.2026" (cs-CZ) or
+    "12/29/2026" (en-US) - and the first non-digit/non-space char is the culture's real separator.
+    Non-Windows / any failure falls back to the typical per-order separator; last resort ISO with "-"."""
+    if "o" in _TB_DT_CACHE: return _TB_DT_CACHE["o"]
+    order, sep = "YMD", "-"
+    try:
+        import ctypes, re
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        buf = ctypes.create_unicode_buffer(16)
+        if k32.GetLocaleInfoEx(None, 0x25, buf, 16) > 0:   # LOCALE_IDATE
+            order = {"0": "MDY", "1": "DMY", "2": "YMD"}.get(buf.value, "YMD")
+        # Separator: ask the OS to format today's short date, then take the first non-digit, non-space
+        # char. (LOCALE_ISEPDAT is a dead end - it returns a 0/1 flag string, not the char.)
+        class _ST(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ushort) for n in ("wYear", "wMonth", "wDayOfWeek", "wDay",
+                                                       "wHour", "wMinute", "wSecond", "wMilliseconds")]
+        k32.GetDateFormatW.restype = ctypes.c_int
+        k32.GetDateFormatW.argtypes = [wintypes.LCID, wintypes.DWORD, ctypes.POINTER(_ST),
+                                       wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_int]
+        lt = time.localtime()
+        stt = _ST(lt.tm_year, lt.tm_mon, 0, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec, 0)
+        raw = ctypes.create_unicode_buffer(64)
+        if k32.GetDateFormatW(0x0400, 0x00000001, ctypes.byref(stt), None, raw, 64) > 0:  # LOCALE_USER_DEFAULT, DATE_SHORTDATE
+            for ch in raw.value:
+                if not ch.isdigit() and not ch.isspace():
+                    sep = ch
+                    break
+            # Order from the formatted string itself (ground truth; LOCALE_IDATE can disagree with the
+            # culture's actual short-date pattern): the 4-digit group's position gives YMD, and for the
+            # rest compare today's day/month against the two 2-digit groups. day==month is ambiguous ->
+            # keep the LOCALE_IDATE value.
+            groups = re.findall(r"\d+", raw.value)
+            if len(groups) == 3:
+                y4 = [i for i, g in enumerate(groups) if len(g) == 4]
+                if y4 and y4[0] == 2:   # year last -> DMY or MDY, tell them apart by today's day/month
+                    a, b = groups[0], groups[1]
+                    if int(a) == lt.tm_mday and int(b) == lt.tm_mon: order = "DMY"
+                    elif int(a) == lt.tm_mon and int(b) == lt.tm_mday: order = "MDY"
+                elif y4:
+                    order = "YMD"
+        else:
+            sep = {"DMY": ".", "MDY": "/", "YMD": "-"}.get(order, "-")
+    except Exception:
+        pass
+    _TB_DT_CACHE["o"] = (order, sep)
+    return _TB_DT_CACHE["o"]
+
+
+_TB_CRE_CACHE: dict = {}   # v3.2.0rc1 round 7: embedded creation dates are expensive to re-read (zip/PDF parse, PIL) - keyed (real, ext, ctime), same lifetime rule as the mediainfo cache
+_TB_W3CDTF_PAT = rb"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})"   # 6 capture groups, so the parse helper's W3CDTF branch fires; a trailing Z/+/-HH:MM right after is picked up as the offset
+
+
+def _tb_created(real: str, ext: str, fallback) -> int | None:
+    """v3.2.0rc1 round 7: the file's REAL creation epoch from embedded metadata, or None.
+
+    A copied file gets ctime = copy time while mtime keeps the original's, so the fs stamps alone
+    can read backwards ("created 29.12 -> modified 21.12"). The label therefore prefers a creation
+    date the file itself carries: EXIF DateTimeOriginal (images), dcterms:created in OOXML
+    docProps/core.xml (docx/xlsx/pptx), meta:creation-date in ODF meta.xml (odt/ods/...), or a raw
+    /CreationDate scan in PDF. Fail-soft everywhere: any problem returns None and the label falls
+    back to the fs stamps. Never raises."""
+    key = (real, ext, fallback)
+    if key in _TB_CRE_CACHE: return _TB_CRE_CACHE[key]
+    val = None
+    try:
+        if ext in (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".odg", ".odf", ".odb", ".odc", ".fods") \
+                or _is_archive_name(os.path.basename(real)):
+            with zipfile.ZipFile(real) as z:   # OOXML: docProps/core.xml carries dcterms:created (W3CDTF) - ODF has no core.xml, only meta.xml, so each is checked by name
+                names = z.namelist()
+                if "docProps/core.xml" in names:
+                    val = _tb_created_parse(z.read("docProps/core.xml").decode("utf-8", "replace"),
+                                            _TB_W3CDTF_PAT)
+                if val is None and "meta.xml" in names:   # ODF: meta:creation-date, same W3CDTF shape
+                    val = _tb_created_parse(z.read("meta.xml").decode("utf-8", "replace"),
+                                            rb"meta:creation-date[^>]*>" + _TB_W3CDTF_PAT)
+        elif ext == ".pdf":
+            with open(real, "rb") as fh:
+                head = fh.read(1 << 20)   # CreationDate sits in the info dict, near the start in practice
+            val = _tb_created_parse(head, rb"/CreationDate\s*\(?D:(\d{14})")
+            if val is None:   # XMP packet alternative: <xmp:CreateDate>2026-12-30T15:40:00+01:00</xmp:CreateDate>
+                val = _tb_created_parse(head, rb"xmp:CreateDate[^>]*>" + _TB_W3CDTF_PAT)
+        elif ext in (".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".heif", ".webp"):
+            from PIL import Image   # lazy contract - Pillow is only a preview-time dependency
+            with Image.open(real) as im:
+                ex = im.getexif()
+                val = _tb_created_parse(str(ex.get(36867) or ex.get(306) or ""),
+                                        rb"(\d{4})[:-](\d{2})[:-](\d{2})[ T]+(\d{2}):(\d{2}):(\d{2})")
+        elif ext in (".dng", ".crw", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".sr2", ".srf",
+                     ".orf", ".pef", ".rw2", ".rwl", ".raf", ".rfw", ".x3f", ".iiq", ".erf"):
+            # v3.2.0rc1 round 7d: camera RAWs - TIFF-based ones (dng/cr2/nef/orf/...) carry a normal EXIF IFD that Pillow reads;
+            # the rest (nrw/cr3/raf/x3f) are not libtiff-readable, so pymediainfo's encoded_date is the fallback. Absent libs -> fail-soft None.
+            try:
+                from PIL import Image
+                with Image.open(real) as im:
+                    ex = im.getexif()
+                val = _tb_created_parse(str(ex.get(36867) or ex.get(306) or ""),
+                                        rb"(\d{4})[:-](\d{2})[:-](\d{2})[ T]+(\d{2}):(\d{2}):(\d{2})")
+            except Exception:
+                pass
+            if val is None:
+                from pymediainfo import MediaInfo   # same lazy hidden-import contract as the media branch
+                for tr in MediaInfo.parse(real).tracks:
+                    if getattr(tr, "encoded_date", None):
+                        val = _tb_created_parse(tr.encoded_date.encode("utf-8", "replace"), _TB_W3CDTF_PAT)
+                        break
+        elif ext in (".mp4", ".m4v", ".mkv", ".mka", ".avi", ".mov", ".wmv", ".wma", ".mpg", ".mpeg",
+                     ".mp3", ".wav", ".ogg", ".oga", ".opus", ".flac", ".m4a", ".aac", ".webm",
+                     ".mts", ".m2ts", ".ts", ".3gp"):
+            from pymediainfo import MediaInfo   # lazy - the same hidden-import contract as tb_media; absent lib -> None (fail-soft)
+            for tr in MediaInfo.parse(real).tracks:
+                if getattr(tr, "encoded_date", None):
+                    val = _tb_created_parse(tr.encoded_date.encode("utf-8", "replace"), _TB_W3CDTF_PAT)
+                    break
+        elif ext in (".exe", ".dll"):
+            import struct   # round 7b: PE COFF TimeDateStamp - link/build epoch, already UTC, returned raw (no W3CDTF parse)
+            with open(real, "rb") as fh:
+                head = fh.read(1024)   # e_lfanew + PE sig + COFF header all live in the first KB in practice
+            if head[:2] == b"MZ":
+                pe = struct.unpack_from("<I", head, 0x3C)[0]
+                if pe + 12 <= len(head) and head[pe:pe + 4] == b"PE\0\0":
+                    ts = struct.unpack_from("<I", head, pe + 8)[0]   # COFF: Machine+2, Sections+2, TimeDateStamp at pe+8
+                    if 946684800 < ts < 4294967295:   # reject zeroed (reproducible builds) and pre-2000 junk; 2096-era shell32 stamps are genuine, keep them
+                        val = ts
+    except Exception:
+        pass
+    _TB_CRE_CACHE[key] = val
+    return val
+
+
+def _tb_created_parse(blob, pat: bytes) -> int | None:
+    """v3.2.0rc1 round 7: one regex + one calendar parse for every creation-date source. W3CDTF (OOXML/
+    ODF/PDF-XMP) may carry a Z (UTC) or a +/-HH:MM offset; EXIF is wall-clock local time with no offset.
+    The offset is applied by shifting the naive epoch with time.mktime, so the returned value is always a
+    correct absolute epoch whatever the host culture is."""
+    if isinstance(blob, str): blob = blob.encode("utf-8", "replace")   # OOXML/ODF/EXIF callers hand over str; the patterns are bytes
+    m = re.search(pat, blob)
+    if not m: return None
+    g = m.groups()
+    try:
+        if len(g) == 1:   # PDF D:YYYYMMDDHHMMSS - classic form has no offset, the D:...+01'00' form does (window scan below)
+            ep = time.mktime((int(g[0][0:4]), int(g[0][4:6]), int(g[0][6:8]),
+                              int(g[0][8:10]), int(g[0][10:12]), int(g[0][12:14]), 0, 0, -1))
+        else:             # 6 groups: W3CDTF 2025-12-29T02:30:57[Z|+/-HH:MM] or EXIF YYYY:MM:DD HH:MM:SS (no offset)
+            ep = time.mktime((int(g[0]), int(g[1]), int(g[2]), int(g[3]), int(g[4]), int(g[5]), 0, 0, -1))
+        return ep - _tb_epoch_off(blob, m.end())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _tb_epoch_off(blob: bytes, pos: int) -> int:
+    """v3.2.0rc1 round 7: UTC offset right after a date stamp, if the source carries one: Z, +HH:MM,
+    +HHMM, the PDF D: form +HH'00', or a bare UTC tag (pymediainfo's encoded_date). re.match on a
+    12-byte window at pos (a search+$ anchor would never fire mid-blob); 0 when nothing offset-shaped
+    follows - that is how EXIF stays wall-clock. A UTC tag means the stamp is UTC, so the offset is the
+    host's current UTC offset (altzone when DST is in effect)."""
+    mo = re.match(rb"\s*(Z|UTC|[+-]\d{2}[:']?\d{2})", blob[pos:pos + 12])
+    if not mo or mo.group(1) == b"Z": return 0
+    if mo.group(1) == b"UTC": return time.altzone if time.localtime().tm_isdst else time.timezone
+    body = re.sub(rb"[^0-9]", b"", mo.group(1)[1:])
+    return (1 if mo.group(1)[0:1] == b"+" else -1) * (int(body[0:2]) * 3600 + int(body[2:4]) * 60)
+
+
+def _tb_dt(epoch: int) -> str:   # v3.2.0rc1 round 2: one culture-aware stamp, e.g. "29.12.2026 19:12" (cs-CZ) or "12/29/2026 19:12" (en-US)
+    order, sep = _tb_dt_order()
+    lt = time.localtime(epoch)
+    y, m, d = str(lt.tm_year), str(lt.tm_mon).zfill(2), str(lt.tm_mday).zfill(2)
+    day, mon, yr = {"MDY": (d, m, y), "DMY": (d, m, y), "YMD": (y, m, d)}[order]
+    return f"{day}{sep}{mon}{sep}{yr} {lt.tm_hour:02d}:{lt.tm_min:02d}"
+
+
+def _tb_dl_attrs(attach) -> str:        # v3.2.0rc1: data-attrs so the zoom-clone re-label hook can rebuild the label from the server HTML too
+    s = f' data-fn="{html.escape(attach["name"], quote=True)}"'
+    if attach.get("size") is not None: s += f' data-size="{attach["size"]}"'
+    if attach.get("mtime") is not None: s += f' data-mtime="{attach["mtime"]}"'
+    if attach.get("ctime") is not None: s += f' data-ctime="{attach["ctime"]}"'
+    if attach.get("created") is not None: s += f' data-created="{attach["created"]}"'   # v3.2.0rc1 round 7: embedded creation date, when the file carries one
+    return s
+
+
+def _tb_finfo(attach) -> str:           # v3.2.0rc1: small shape on the server - visible on the board too (round 2), the JS clone re-labels with the big shape
+    if attach.get("size") is None: return ""
+    return f'<span class="tb-finfo">({_tb_size_txt(attach["size"])})</span>'
+
+
 def render_posts(page: int = 1) -> str:
     """Render one page of tilt cards as HTML, newest first."""
     if not POSTS:
@@ -5038,15 +5310,17 @@ def render_posts(page: int = 1) -> str:
                          f'<a class="dl" href="{html.escape(attach["url"])}" '
                          f'download="{html.escape(attach["name"], quote=True)}" '
                          f'title="Download">&#11015;</a></span>'
-                         f'<a class="download" href="{html.escape(attach["url"])}">'
-                         f'\U0001F4C4 {html.escape(attach["name"])}</a>')
+                         f'<a class="download" href="{html.escape(attach["url"])}" '
+                         f'{_tb_dl_attrs(attach)}>'
+                         f'\U0001F4C4 {html.escape(attach["name"])}{_tb_finfo(attach)}</a>')
             elif attach.get("preview"):
                 # v2.3.0: in-card preview slot (renderer below) + download link always kept
                 ptype = html.escape(attach["preview"])
                 extra = (f'<span class="preview-slot" data-type="{ptype}" '
                          f'data-url="{html.escape(attach["url"])}"></span>'
-                         f'<a class="download" href="{html.escape(attach["url"])}">'
-                         f'\U0001F4C4 {html.escape(attach["name"])}</a>')
+                         f'<a class="download" href="{html.escape(attach["url"])}" '
+                         f'{_tb_dl_attrs(attach)}>'
+                         f'\U0001F4C4 {html.escape(attach["name"])}{_tb_finfo(attach)}</a>')
             else:
                 # v3.0.0RC6: no picture/preview (file_preview:0) but the facts route still answers -
                 # one .tb-media-meta line above the download link; boot() fills [data-meta-url] via JS
@@ -5054,8 +5328,9 @@ def render_posts(page: int = 1) -> str:
                 meta_html = (f'<div class="tb-media-meta" data-meta-url="{html.escape(attach["url"])}"></div>'
                              if attach.get("meta") else "")
                 extra = (f'{meta_html}'
-                         f'<a class="download" href="{html.escape(attach["url"])}">'
-                         f'\U0001F4C4 {html.escape(attach["name"])}</a>')
+                         f'<a class="download" href="{html.escape(attach["url"])}" '
+                         f'{_tb_dl_attrs(attach)}>'
+                         f'\U0001F4C4 {html.escape(attach["name"])}{_tb_finfo(attach)}</a>')
         # v1.23.0: rating row, always visible (counts are shared content),
         # positioned just left of the delete cross - structure here, theme
         # visuals in the stylesheets; zero counts render no badge at all.
@@ -5204,6 +5479,7 @@ class Handler(BaseHTTPRequestHandler):
             page = page.replace("__RO_ROLE__", str(role_now == "ro").lower())  # v2.1.0: hide composer + delete crosses
             page = page.replace("__NO_DEL__", str(bool(AUTH_SUPER) and role_now != "sup").lower())  # v2.6RC1: bool() first - empty pass_supervisor must emit false, not an empty string
             page = page.replace("__AUTH_ENABLED__", "true" if AUTH_ENABLED else "false")  # v2.1.x: Login button visibility
+            page = page.replace("__TB_DT__", _tb_dt_order()[0]).replace("__TB_DSEP__", _tb_dt_order()[1])  # v3.2.0rc1 round 2: culture date order/separator for the card labels' tbDt()
             body = page.encode("utf-8")
             # v1.18.1: no-store - the grid (rows/cols) and all settings logic live in this
             # document's inline JS, so a heuristically cached copy would silently ignore the
@@ -7325,7 +7601,7 @@ def _sync_worker() -> None:
 # full of files posts nothing.
 # ---------------------------------------------------------------------------
 # a tombstoned robot line: "Admin: file <name> removed at <stamp>" (no file:// tail left)
-ROBOT_TOMB_RE = re.compile(r"file (\S+) removed at \d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+ROBOT_TOMB_RE = re.compile(r"file (\S+) removed at [\d./-]{8,10} \d{2}:\d{2}")  # v3.2.0rc1: tolerant of the old ISO stamp AND the new culture stamp (29.12.2026 19:12) so old chat.txt lines still parse
 
 
 def _robot_referenced_names() -> set[str]:
@@ -7375,7 +7651,7 @@ def _robot_tombstone(idx: int, name: str) -> None:
         return
     head = base[:m.start()].rstrip()          # "author:" (+ rating tail if present)
     rm = RATING_RE.search(head)
-    stamp = time.strftime("%Y-%m-%d %H:%M")
+    stamp = _tb_dt(int(time.time()))   # v3.2.0rc1 round 2: same culture-aware stamp as the card labels ("29.12.2026 19:12" cs-CZ)
     if rm:  # a rated card keeps its rating tail at the very end of the line
         text = head[:rm.start()].rstrip() + " file " + name + " removed at " + stamp + rm.group(0)
     else:
