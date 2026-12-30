@@ -2234,6 +2234,7 @@ window.TB_AUTH_MODE = __AUTH_MODE__;
   <div class="row"><label for="styleSelect">Style</label><select id="styleSelect"></select></div>
   <div class="row"><label for="colsInput" title="How many cards sit side by side in one row">Columns</label><input id="colsInput" type="number" min="1" max="100"></div>
   <div class="row"><label for="rowsInput" title="How many rows of cards fill one page">Rows</label><input id="rowsInput" type="number" min="1" max="1000"></div>
+  <div class="row"><label for="rotInput" title="Unchecked: every card renders perfectly straight, no random tilt">Rotation</label><input id="rotInput" type="checkbox"></div>
   <div class="row"><label></label><button id="reloginBtn" type="button" hidden>Login</button></div>
   <p class="hint">Changes are saved to your browser (cookie) and applied on reload.</p>
 </div>
@@ -2336,6 +2337,7 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
 <script>window.DEFAULT_STYLE = "__DEFAULT_STYLE__";
 window.DEFAULT_ROWS = __DEFAULT_ROWS__;
 window.DEFAULT_COLUMNS = __DEFAULT_COLUMNS__;
+window.DEFAULT_ROTATION = __DEFAULT_ROTATION__;  // v3.2.0rc3: per-visitor tilt switch - 1 = cards keep their random tilt, 0 = all render straight (cookie 'rot' only written when it differs from this)
 window.SLOW_UPLOAD = __SLOW_UPLOAD__;
 window.TB_DT = "__TB_DT__";    // v3.2.0rc1 round 2: culture date order (MDY|DMY|YMD) from the OS locale - the card labels' tbDt() reads it
 window.TB_DSEP = "__TB_DSEP__";  // v3.2.0rc1 round 2: culture date separator ("." for cs-CZ, "/" or "-" for en-US)
@@ -2354,6 +2356,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
 
   const colsInput = document.getElementById("colsInput");   // v1.7.0: board grid
   const rowsInput = document.getElementById("rowsInput");
+  const rotInput = document.getElementById("rotInput");     // v3.2.0rc3: per-visitor tilt switch
 
   function readCookie() {
     for (const part of document.cookie.split(";")) {
@@ -2371,7 +2374,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     return Number.isFinite(n) && n >= 1 && n <= max ? n : def;
   }
 
-  function writeCookie(name, style, colsRaw, rowsRaw) {
+  function writeCookie(name, style, colsRaw, rowsRaw, rot) {
     const params = new URLSearchParams();
     // Inputs hand over strings - normalize before the default comparison,
     // otherwise "35" !== 35 and every reload writes a pointless cookie.
@@ -2380,6 +2383,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     if (style && style !== window.DEFAULT_STYLE) params.set("style", style);
     if (cols !== window.DEFAULT_COLUMNS) params.set("cols", cols);  // defaults stay cookie-free
     if (rows !== window.DEFAULT_ROWS) params.set("rows", rows);
+    if (rot !== window.DEFAULT_ROTATION) params.set("rot", rot);    // v3.2.0rc3: same rule - 1 is the usual default, only 0 gets written
     document.cookie = params.toString()
       ? COOKIE + "=" + encodeURIComponent(params.toString()) + ";path=/"
       : COOKIE + "=;path=/;max-age=0";  // back to defaults -> forget the cookie
@@ -2391,14 +2395,25 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   const style = (saved && saved.get("style")) || window.DEFAULT_STYLE;
   let cols = cleanGrid(saved && saved.get("cols"), window.DEFAULT_COLUMNS, 100); // v1.17.0: mobile first-visit default may lower this
   const rows = cleanGrid(saved && saved.get("rows"), window.DEFAULT_ROWS, 1000);
+  const rot = saved && saved.get("rot") === "0" ? 0 : window.DEFAULT_ROTATION;  // v3.2.0rc3: only "0" is ever stored, anything else = default
 
   if (saved) {  // remember this visitor's theme - no server round-trip needed
     document.getElementById("theme").href = "/style.css?name=" + encodeURIComponent(style);
   }
 
+  // v3.2.0rc3: per-visitor rotation. --tilt is baked INLINE on every card (server-rendered
+  // HTML + JS appends), and an inline custom property cannot be beaten by a class rule -
+  // so the only override that also straightens already-rendered cards is a stylesheet rule
+  // with !important. One rule, zero changes to either render path.
+  if (rot !== window.DEFAULT_ROTATION) {
+    const rs = document.createElement("style");
+    rs.textContent = ".tilt { --tilt: 0deg !important; }";
+    document.head.appendChild(rs);
+  }
+
   function closeAndReload() {  // persist the current box values, then apply them
     writeCookie(nameInput.value.trim() || DEFAULT_NAME, styleSelect.value,
-                colsInput.value, rowsInput.value);
+                colsInput.value, rowsInput.value, rotInput.checked ? 1 : 0);
     location.reload();
   }
 
@@ -2408,6 +2423,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       styleSelect.value = style;             // an empty select would show its first option
       colsInput.value = cols;                // grid prefills the same way (v1.7.0)
       rowsInput.value = rows;
+      rotInput.checked = rot === 1;          // v3.2.0rc3: rotation checkbox prefills from cookie/default
       box.classList.remove("hidden");
       box.setAttribute("aria-hidden", "false");
     } else closeAndReload();               // closing = save + reload with new style
@@ -2417,6 +2433,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   colsInput.addEventListener("keydown", (e) => { if (e.key === "Enter") closeAndReload(); });
   rowsInput.addEventListener("keydown", (e) => { if (e.key === "Enter") closeAndReload(); });
   styleSelect.addEventListener("change", closeAndReload);
+  rotInput.addEventListener("change", closeAndReload);  // v3.2.0rc3: a checkbox is safe to save on change (no spinner mid-edit like cols/rows)
   // cols/rows deliberately have NO change listener: typing or using the number
   // spinner must not fire a save+reload mid-edit - Enter or the gear closes them.
 
@@ -2453,6 +2470,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     nameInput.value = name;       // prefill like the icon-open path does - the box is
     colsInput.value = cols;       // shown without a click, so its inputs would stay empty
     rowsInput.value = rows;       // (the style dropdown prefills itself once /styles lands)
+    rotInput.checked = rot === 1; // v3.2.0rc3: same prefill as the icon-open path
     box.classList.remove("hidden");
     box.setAttribute("aria-hidden", "false");
   }
@@ -4524,6 +4542,7 @@ html.tb-loaded body { visibility: visible; }
 #settingsBox label { font-weight: 700; white-space: nowrap; }
 #settingsBox input, #settingsBox select { padding: 6px 10px; border-radius: 8px;
   border: 1px solid var(--line, #ccc); background: var(--field, #fff); color: inherit; font-size: 14px; }
+#settingsBox input[type="checkbox"] { padding: 0; width: 17px; height: 17px; accent-color: var(--accent, #4a7cff); cursor: pointer; }  /* v3.2.0rc3: the Rotation checkbox - keep it a compact square, not a full-width text field */
 #settingsBox .hint { margin: 0; flex-basis: 100%; width: 100%; opacity: .65; font-size: 12px; }
 .hidden { display: none !important; }
 /* attachment affordances shared by every theme (visuals live in the stylesheets) */
@@ -5455,12 +5474,12 @@ def _header_html() -> str:
     return ""
 
 
-def _visitor_from_cookie(cookie_header: str) -> tuple[str | None, str | None, str | None, str | None]:
+def _visitor_from_cookie(cookie_header: str) -> tuple[str | None, str | None, str | None, str | None, str | None]:
     """v1.27.0: decode the 'tiltboard' cookie written by the settings box - an encoded
-    query string (name=..&style=..&cols=..&rows=..) carrying only values that differ from
+    query string (name=..&style=..&cols=..&rows=..&rot=..) carrying only values that differ from
     defaults. Missing or unreadable parts stay None, so a log line shows exactly what this
     browser remembers."""
-    out = {"name": None, "style": None, "cols": None, "rows": None}
+    out = {"name": None, "style": None, "cols": None, "rows": None, "rot": None}
     for part in (cookie_header or "").split(";"):
         key, _, value = part.strip().partition("=")
         if key == "tiltboard" and value:
@@ -5468,7 +5487,7 @@ def _visitor_from_cookie(cookie_header: str) -> tuple[str | None, str | None, st
             for field in out:
                 if field in fields:
                     out[field] = fields[field][0]
-    return out["name"], out["style"], out["cols"], out["rows"]
+    return out["name"], out["style"], out["cols"], out["rows"], out["rot"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -5538,10 +5557,10 @@ class Handler(BaseHTTPRequestHandler):
             locked = AUTH_ENABLED and role_now is None
             # v1.27.0: who's here - client address plus whatever this browser has stored
             host, port_no = self.client_address[0], self.client_address[1]
-            n_v, s_v, c_v, r_v = _visitor_from_cookie(self.headers.get("Cookie") or "")
-            if n_v or s_v or c_v or r_v:
-                log.info("page opened by %s:%d - name=%s style=%s cols=%s rows=%s",
-                         host, port_no, n_v, s_v, c_v, r_v)
+            n_v, s_v, c_v, r_v, t_v = _visitor_from_cookie(self.headers.get("Cookie") or "")
+            if n_v or s_v or c_v or r_v or t_v:
+                log.info("page opened by %s:%d - name=%s style=%s cols=%s rows=%s rot=%s",
+                         host, port_no, n_v, s_v, c_v, r_v, t_v)
             else:
                 log.info("page opened by %s:%d (first visit or cleared cookies - defaults apply from config.json)",
                          host, port_no)
@@ -5557,7 +5576,8 @@ class Handler(BaseHTTPRequestHandler):
                     .replace("__DEFAULT_STYLE__", STYLE_NAME)      # dropdown default
                     .replace("__DEFAULT_ROWS__", str(ROWS))
                     .replace("__DEFAULT_COLUMNS__", str(COLUMNS))
-                    .replace("__SLOW_UPLOAD__", str(SLOW_UPLOAD)))       # v1.22.0: slow-network upload switch
+                    .replace("__SLOW_UPLOAD__", str(SLOW_UPLOAD))       # v1.22.0: slow-network upload switch
+                    .replace("__DEFAULT_ROTATION__", "0" if ROTATION_OFF else "1"))  # v3.2.0rc3: server default for the per-visitor Rotation checkbox
             # role_now was computed at the top of this branch; locked visitors see only the overlay.
             page = page.replace("__AUTH_MODE__", "true" if locked else "false")
             page = page.replace("__RO_ROLE__", str(role_now == "ro").lower())  # v2.1.0: hide composer + delete crosses

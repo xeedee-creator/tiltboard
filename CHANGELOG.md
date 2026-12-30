@@ -15,6 +15,10 @@ All notable changes to Tiltboard are documented here. Format follows [Keep a Cha
 
 ### Fixed
 - DMY/MDY order bug introduced mid-cycle: order was taken from `LOCALE_IDATE` while the separator came from `GetDateFormatW` - on this cs-CZ machine the two disagreed and produced `12.29.2026`. Order is now parsed from the formatted string (today's day/month disambiguate; genuinely ambiguous day==month falls back to the API flag).
+- **Rotation checkbox polish** - the new checkbox no longer inherits the text-field styling (padding, full width) of the other settings inputs: it renders as a compact 17×17 square with the theme's accent colour.
+
+### Added (rc3)
+- **Rotation checkbox** - the cookie settings panel (gear icon) gains a **Rotation** checkbox next to the Rows num-box. Unchecking it renders every card perfectly straight (0°) - both the server-rendered initial HTML and JS-appended cards, via a `.tilt { --tilt: 0deg !important; }` override that beats the inline per-card angle without touching either render path; hover/post animations keep running. The state is remembered per browser in the `tiltboard` cookie (`rot=0`, written only when it differs from the default - the same cookie-free-defaults rule as cols/rows). The default for a new user comes from config `"rotation"` (currently `1` = tilt on); the cookie round-trip and the log line (`page opened by … rot=0`) are covered. The config key itself is unchanged - it is now only the new-user default, the checkbox overrides it per browser.
 
 ## [3.1.0] - 2026-12-29
 
