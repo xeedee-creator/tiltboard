@@ -5,6 +5,12 @@ All notable changes to Tiltboard are documented here. Format follows [Keep a Cha
 ## [3.2.0] - 2026-12-30
 
 ### Added (rc4)
+- **Welcome-dialog polish round** - five refinements after the first onboarding test:
+  - Title is now **"Welcome to Tiltboard!"** (bold brand name).
+  - The dialog prefills every value-box from `config.json` defaults (`DEFAULT_COLUMNS`, `DEFAULT_ROWS`, `DEFAULT_ROTATION`, `DEFAULT_STYLE`), so a new user starts from the admin's chosen baseline instead of empty fields; the phone rule (`cols=1` under 700 px) still wins afterwards.
+  - The hint text became a **coloured bubble** - each tour step has its own hue (blue → violet → amber → green) - and a connector line is drawn from the bubble down to the flashing control group (columns/rows/rotation share ONE rectangle; the buttons group gets its own flash). The line is measured in overlay coordinates, so it stays attached at any window size.
+  - After the dialog closes, the **gear icon flashes 3×** (yellow glow) once the board reloads - a one-shot `sessionStorage` flag survives the reload, so the user immediately sees where the settings went.
+  - **Start/Login is its own tour step**: the button is always visible on the dialog (labelled "Start" on a locked board, "Login" otherwise), and step 4 introduces it with its own bubble + flashing buttons group; the Next button no longer hides it.
 - **First-visit onboarding dialog** - a brand-new visitor (no `tiltboard` cookie AND no `tiltboard_seen` marker) no longer just lands on the board: a centred welcome dialog appears with the name field first (cursor in it, hint text explains it prefixes every post), then the same options as the cookie panel - style dropdown (same list, same preselect), columns, rows, rotation - and a Next button that walks a short 3-step tour (1: fill your name → 2: pick a theme → 3: configure your grid + rotation), flashing the matching controls at each step. The final step shows the Start/Finish button, which writes the cookie, closes the dialog with a fly-to-the-gear animation and reloads. On a password-protected board the visitor sees a Start step first, then the tour - the login overlay (z 70) sits under the dialog (z 80) so nothing stacks wrongly. A tiny `tiltboard_seen=1` marker cookie (1 year) is written as soon as the dialog is shown, so the dialog never reappears even when every choice is default (the main cookie only stores non-defaults); opening the gear panel by hand also counts as welcomed. The cookie panel stays as the fallback/settings path - nothing is removed.
 
 ### Added

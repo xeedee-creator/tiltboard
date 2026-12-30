@@ -2247,8 +2247,9 @@ window.TB_AUTH_MODE = __AUTH_MODE__;
 <div id="welcomeOverlay" class="hidden" aria-hidden="true">
   <div class="dialog" id="welcomeDialog" role="alertdialog" aria-modal="true"
        aria-labelledby="welcomeTitle">
-    <p id="welcomeTitle"><b>Tiltboard</b> &mdash; welcome! First time here?</p>
+    <p id="welcomeTitle">Welcome to <b>Tiltboard</b>!</p>
     <p class="hint" id="welcomeHint">Pick a name &mdash; it labels every message you post, so others know who said what.</p>
+    <div id="wcLink" aria-hidden="true"></div>  <!-- v3.2.0rc4: connector line from the hint bubble down to the flashed control rectangle -->
     <div class="row" id="wcName"><label for="wcNameInput">Name</label><input id="wcNameInput" type="text" maxlength="30" autocomplete="off"></div>
     <div class="row" id="wcStyle"><label for="wcStyleSelect">Style</label><select id="wcStyleSelect"></select></div>
     <div class="row" id="wcCols"><label for="wcColsInput">Columns</label><input id="wcColsInput" type="number" min="1" max="100"></div>
@@ -2379,20 +2380,49 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     "Set the grid: how many cards per row and per page. Rotation: uncheck it for perfectly straight cards.",
   ];
   let step = 0, started = !locked;
+  // v3.2.0rc4: the hint is a colored bubble; each step has its own hue, and a connector
+  // line is drawn from the bubble down to the flashed (same-colored) control rectangle.
+  const BUB = ["#2b7a9e", "#7a52a8", "#b0742a", "#3d7a3d"];
+  const link = document.getElementById("wcLink");
   function flash(i) {
     rows.forEach(r => r.classList.remove("wc-flash"));
-    if (i < 0 || i > 2) return;
-    const group = i === 2 ? rows.slice(2) : [rows[i]];
+    dlg.classList.remove("wc-flash-btns");
+    link.style.display = "none";
+    if (i < 0) return;
+    let group;
+    if (i === 2) group = rows.slice(2);                 // grid + rotation share ONE rectangle
+    else if (i === 3) { group = []; dlg.classList.add("wc-flash-btns"); }  // login/Start step
+    else group = [rows[i]];
     group.forEach(r => { void r.offsetWidth; r.classList.add("wc-flash"); });
+    // Connector: one vertical segment from the bubble bottom to the top of the
+    // highlighted group (or the buttons row). The dialog is position:static, so the
+    // line is placed in the overlay's coordinate space and the overlay centers it.
+    const or = ov.getBoundingClientRect();
+    const hb = hint.getBoundingClientRect();
+    const target = (i === 3 ? document.getElementById("wcBtns") : group[0]);
+    const tb = target.getBoundingClientRect();
+    const top = hb.bottom - or.top, h = tb.top - or.top - top;
+    if (h > 4) {
+      link.style.cssText = "display:block;left:50%;width:2px;top:" + top + "px;height:" + h + "px;";
+      link.style.background = BUB[Math.min(i, BUB.length - 1)];
+    }
   }
   function paint() {
     hint.textContent = step < 3 ? HINTS[step] : (locked
       ? "Almost done \u2014 press Start to unlock the board (password comes next)."
       : "Ready! Press Finish \u2014 the dialog tucks itself into the gear icon.");
-    startBtn.hidden = !(locked && !started);
+    hint.style.background = BUB[Math.min(step, BUB.length - 1)];
+    hint.style.borderColor = BUB[Math.min(step, BUB.length - 1)];
+    // v3.2.0rc4: the Start/Login button lives on the dialog in both modes - on a
+    // locked board it unlocks first, otherwise it is a tour step that introduces it.
+    startBtn.hidden = false;
+    startBtn.textContent = locked ? "Start" : "Login";
     nextBtn.hidden = locked && !started;
     nextBtn.textContent = step < 3 ? "Next" : "Finish";
-    if (started) { flash(step); (step === 0 ? nameIn : step === 1 ? styleSel : colsIn).focus(); }
+    if (started) {
+      flash(step);
+      (step === 0 ? nameIn : step === 1 ? styleSel : step === 2 ? colsIn : startBtn).focus();
+    }
   }
   nextBtn.addEventListener("click", () => {
     if (locked && !started) { started = true; paint(); return; }
@@ -2414,12 +2444,34 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
       window.tbMarkSeen();  // the dialog was completed - never show it again
       // The settings IIFE exposes its own save+reload (writeCookie + location.reload),
       // so the persist path is a direct call - no gear-toggle trick that could open the box.
+      // v3.2.0rc4: the gear's 3x flash must survive this reload - leave a one-shot flag
+      // the reloaded page picks up (see the flash block at the end of this IIFE).
+      try { sessionStorage.setItem("tb_gearflash", "1"); } catch (e) {}
       (window.tbCloseAndReload || function () { document.getElementById("settingsIcon").click(); })();
     }, 380);
   }
+  // v3.2.0rc4: gear flash after Finish - the flag is set in finish() right before the
+  // reload, so the reloaded page flashes the gear 3x to point at where settings went.
+  try {
+    if (sessionStorage.getItem("tb_gearflash")) {
+      sessionStorage.removeItem("tb_gearflash");
+      const gear = document.getElementById("settingsIcon");
+      if (gear) {
+        gear.classList.add("wc-gear-flash");
+        gear.addEventListener("animationend", () => gear.classList.remove("wc-gear-flash"), { once: true });
+      }
+    }
+  } catch (e) {}
+
   window.tbWelcomeStart = function () {
     window.tbMarkSeen();  // shown at all = this browser has been welcomed (all-default Finish writes no main cookie, so without this marker the dialog would return on every reload)
     ov.classList.remove("hidden"); ov.setAttribute("aria-hidden", "false");
+    // v3.2.0rc4: prefill every value-box from the server defaults (config.json) - the
+    // no-cookie path used to leave cols/rows/rotation empty until the gear prefilled them.
+    colsIn.value = window.DEFAULT_COLUMNS;
+    rowsIn.value = window.DEFAULT_ROWS;
+    rotIn.checked = window.DEFAULT_ROTATION === 1;
+    if (styleSel.options.length) styleSel.value = window.DEFAULT_STYLE;  // options may not have landed from /styles yet - the settings IIFE re-preselects once they do
     if (window.matchMedia("(max-width: 700px)").matches) colsIn.value = 1;  // v1.17.0 phone rule, same as the old box prefill
     paint();
   };
@@ -2557,7 +2609,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     // this line the dropdown always opened on 'classic'.
     if (![...styleSelect.options].some(o => o.value === style)) styleSelect.value = window.DEFAULT_STYLE;
     else styleSelect.value = style;
-    if (wcSel) wcSel.value = style;  // same preselect for the welcome dialog's own dropdown
+    if (wcSel) wcSel.value = style;  // same preselect for the welcome dialog's own dropdown (also covers the case the dialog opened before /styles landed)
   });
 
   // Requirement: a non-default name prefixes every new post as "Mark: Hello!".
@@ -4840,6 +4892,17 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
 @keyframes wcFlash {
   0%, 100% { box-shadow: 0 0 0 0 rgba(255, 200, 0, 0); background: transparent; }
   50% { box-shadow: 0 0 0 4px rgba(255, 200, 0, .55); background: rgba(255, 200, 0, .12); } }
+/* v3.2.0rc4: hint bubble + connector line + login-step flash (colors set per step in JS) */
+#welcomeHint { border: 2px solid transparent; border-radius: 10px; padding: 8px 12px;
+  color: #fff; text-shadow: 0 1px 1px rgba(0,0,0,.35); transition: background .25s, border-color .25s; }
+#wcLink { position: absolute; display: none; pointer-events: none; }
+#welcomeDialog.wc-flash-btns #wcBtns { animation: wcFlash 1.1s ease-in-out 2; border-radius: 8px; }
+/* v3.2.0rc4: after the dialog flies into the gear, the gear itself flashes 3x so the
+   visitor knows where the settings went. */
+#settingsIcon.wc-gear-flash { animation: wcGearFlash .9s ease-in-out 3; }
+@keyframes wcGearFlash {
+  0%, 100% { box-shadow: 0 2px 8px rgba(0,0,0,.25); transform: scale(1); }
+  50% { box-shadow: 0 0 0 6px rgba(255, 200, 0, .6); transform: scale(1.18); } }
 #welcomeDialog.wc-min { transform-origin: top right; animation: wcMin .38s ease-in forwards; }
 @keyframes wcMin {
   to { transform: translate(42vw, -42vh) scale(.06); opacity: .2; } }
