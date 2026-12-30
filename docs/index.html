@@ -79,6 +79,7 @@ python tiltboard/app.py            # → http://localhost:8000</pre>
     <li><b>Optional security (v2.1+)</b><code>pass_full_access</code> / <code>pass_read_only</code>: theme-styled login dialog, read-only visitors can see/download/rate but never post or delete. Failed attempts are logged.</li>
     <li><b>Two-server sync (v2.0+)</b>Point <code>server_1_sync</code> + shared token at another Tiltboard: posts, ratings, deletions and reordering mirror both ways with automatic file transfer — even after offline periods.</li>
     <li><b>Data-folder robot (v3.1)</b>Point <code>"robot"</code> at a name and the board watches its data folder: files dropped in appear as posted cards from that user, deletions leave a "file removed" tombstone a supervisor clears — a drop-zone board with no extra tooling.</li>
+  <li><b>Welcome wizard &amp; smarter cards (v3.2)</b>New visitors get a step-by-step welcome dialog (name, theme, grid, rotation, login) that collapses into the settings wheel; CSV files render as a real grid; cards show file size and creation date, and a Rotation checkbox joins the cookie panel.</li>
   <li><b>Nine visual themes</b>Classic, paper, sunset, mono, terminal, midnight, neon (glowing edges), floating (deep shadows) and glass. Your choice is stored per-browser cookie; the default comes from config.json.</li>
   </ul>
 </section>
