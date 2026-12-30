@@ -2236,8 +2236,10 @@ window.TB_AUTH_MODE = __AUTH_MODE__;
   <div class="row"><label for="rowsInput" title="How many rows of cards fill one page">Rows</label><input id="rowsInput" type="number" min="1" max="1000"></div>
   <div class="row"><label for="rotInput" title="Unchecked: every card renders perfectly straight, no random tilt">Rotation</label><input id="rotInput" type="checkbox"></div>
   <div class="row"><label></label><button id="reloginBtn" type="button" hidden>Login</button></div>
-  <p class="hint">Changes are saved to your browser (cookie) and applied on reload.</p>
 </div>
+
+<!-- v3.2.0rc4: the old permanent hint line inside the settings box, demoted to a short-lived toast shown when the gear opens the box. -->
+<div id="settingsHint" class="hidden" role="status">Changes are saved to your browser (cookie) and applied on reload.</div>
 
 <!-- v3.2.0rc4: first-visit onboarding - a visitor without the tiltboard cookie gets this
      welcome dialog instead of the auto-opened settings box. Same .dialog anatomy as the
@@ -2307,9 +2309,16 @@ __ARROWS_BOTTOM__
    (themed) login dialog and the settings gear; composer/search/pager stay hidden until the
    signed cookie from /login arrives on location.replace('/'). */
 window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login button in settings even when logged in
-  var relock = function (keepHeader) {  // v2.1.x: shared by the locked-page reveal AND the Login button (re-lock while logged in);
+  window.tbRelock = function (keepHeader) {  // v2.1.x: shared by the locked-page reveal AND the Login button (re-lock while logged in); v3.2.0rc4: exposed on window so the welcome dialog's Login step can raise it;
     // v2.1.2: keepHeader keeps .wrap visible so header.html still renders on the login screen
     // (a locked page bakes empty posts and pagers, nothing sensitive can leak from it)
+    // v3.2.0rc4: relock() marks the box as closed by ITSELF (data-relocked) so the welcome
+    // Login step can restore it later WITHOUT opening it first - a plain relock would have
+    // dismissed the login overlay instantly (dismissLogin restores a data-relocked box).
+    if (arguments.length > 1) {
+      var rbx = document.getElementById("settingsBox");
+      if (rbx) { rbx.setAttribute("data-relocked", "1"); rbx.setAttribute("aria-hidden", "true"); }
+    }
     var w = document.querySelector(".wrap"); if (w && !keepHeader) w.style.display = "none";
     ["searchIcon", "searchInput"].forEach(function (id) { var el = document.getElementById(id); if (el) el.style.display = "none"; });
     var sbx = document.getElementById("settingsBox");
@@ -2323,11 +2332,11 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     document.getElementById("loginPass").focus();
   };
   var rb = document.getElementById("reloginBtn");   // v2.1.x: Login button in settings - also for logged-in users
-  if (rb) { rb.hidden = !window.TB_AUTH_ENABLED; if (window.TB_AUTH_ENABLED) rb.onclick = relock; }
+  if (rb) { rb.hidden = !window.TB_AUTH_ENABLED; if (window.TB_AUTH_ENABLED) rb.onclick = function () { window.tbRelock(); }; }  // v3.2.0rc4: no-arg call - keepHeader stays undefined (wrap hidden, pre-rc4 behavior); wrapped so the click event is never the (length-1) argument
   if (window.TB_AUTH_MODE) {
     document.querySelectorAll(".composer, .pager, #searchIcon, #searchInput, .arrow, #board")
       .forEach(function (el) { el.style.display = "none"; });  // v2.1.2: #board stays hidden too
-    relock(true);  // v2.1.2: header.html remains visible on the login screen
+    window.tbRelock(true);  // v2.1.2: header.html remains visible on the login screen
   }
   // v2.1.x: a logged-in user who re-locked via the Login button can walk away again -
   // Escape or a click on the backdrop restores exactly what relock() hid (the board,
@@ -2343,6 +2352,17 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     if (sbx && sbx.getAttribute("data-relocked") === "1") {
       sbx.classList.remove("hidden"); sbx.setAttribute("aria-hidden", "false");
       sbx.removeAttribute("data-relocked");
+      // v3.2.0rc4: the box comes back WITHOUT a gear click, so its inputs were never prefilled
+      // - a later save from this box would have written stale/empty values. Prefill from the
+      // cookie (the same read the gear-open path does).
+      const s = readCookie();
+      const ni = document.getElementById("nameInput"), ss = document.getElementById("styleSelect");
+      const ci = document.getElementById("colsInput"), ri = document.getElementById("rowsInput"), roi = document.getElementById("rotInput");
+      if (ni) ni.value = (s && s.get("name")) || "User";
+      if (ss && s && s.get("style")) ss.value = s.get("style");
+      if (ci) ci.value = cleanGrid(s && s.get("cols"), window.DEFAULT_COLUMNS, 100);
+      if (ri) ri.value = cleanGrid(s && s.get("rows"), window.DEFAULT_ROWS, 1000);
+      if (roi) roi.checked = rotRead(s) === 1;
     }
   }
   if (loEl) {
@@ -2371,6 +2391,7 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
   const styleSel = document.getElementById("wcStyleSelect");
   const colsIn = document.getElementById("wcColsInput"), rowsIn = document.getElementById("wcRowsInput");
   const rotIn = document.getElementById("wcRotInput");
+  const inputs = { name: nameIn, style: styleSel, cols: colsIn, rows: rowsIn, rot: rotIn };  // v3.2.0rc4: one handle for the cookie prefill-back (tbCookiePrefill)
   const locked = !!window.TB_AUTH_MODE;
   // Tour: 0 = name, 1 = style, 2 = grid+rotation, 3 = login (or Finish). Step 0 is the
   // resting state (no flash); Next flashes the row group it is explaining.
@@ -2394,23 +2415,33 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     else if (i === 3) { group = []; dlg.classList.add("wc-flash-btns"); }  // login/Start step
     else group = [rows[i]];
     group.forEach(r => { void r.offsetWidth; r.classList.add("wc-flash"); });
+    // v3.2.0rc4: controls to fill keep blinking until Next is pressed (infinite wcFlash).
+    // v3.2.0rc4: step-gating - step 0: only Name editable; step 1: Name+Style; step 2+: all.
+    const editable = i <= 0 ? [nameIn] : i === 1 ? [nameIn, styleSel] : [nameIn, styleSel, colsIn, rowsIn, rotIn];
+    [nameIn, styleSel, colsIn, rowsIn, rotIn].forEach(el => {
+      el.disabled = editable.indexOf(el) === -1;
+      el.closest(".row").classList.toggle("wc-locked", el.disabled);
+    });
     // Connector: one vertical segment from the bubble bottom to the top of the
     // highlighted group (or the buttons row). The dialog is position:static, so the
     // line is placed in the overlay's coordinate space and the overlay centers it.
     const or = ov.getBoundingClientRect();
     const hb = hint.getBoundingClientRect();
+    // v3.2.0rc4: target the row, not the input - the input sits a few px inside the row,
+    // which left the step-0 line shorter than the draw threshold (invisible in step 1).
     const target = (i === 3 ? document.getElementById("wcBtns") : group[0]);
     const tb = target.getBoundingClientRect();
     const top = hb.bottom - or.top, h = tb.top - or.top - top;
-    if (h > 4) {
-      link.style.cssText = "display:block;left:50%;width:2px;top:" + top + "px;height:" + h + "px;";
+    if (h > 2) {
+      link.style.cssText = "display:block;left:50%;width:3px;top:" + top + "px;height:" + h + "px;";
       link.style.background = BUB[Math.min(i, BUB.length - 1)];
     }
   }
   function paint() {
+    // v3.2.0rc4: step-3 hint points at the actual button the user must press next.
     hint.textContent = step < 3 ? HINTS[step] : (locked
-      ? "Almost done \u2014 press Start to unlock the board (password comes next)."
-      : "Ready! Press Finish \u2014 the dialog tucks itself into the gear icon.");
+      ? "Press Start to unlock the board \u2014 the password comes next."
+      : "Ready! Press Login to change user level \u2014 or Finish to start posting.");
     hint.style.background = BUB[Math.min(step, BUB.length - 1)];
     hint.style.borderColor = BUB[Math.min(step, BUB.length - 1)];
     // v3.2.0rc4: the Start/Login button lives on the dialog in both modes - on a
@@ -2419,18 +2450,46 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     startBtn.textContent = locked ? "Start" : "Login";
     nextBtn.hidden = locked && !started;
     nextBtn.textContent = step < 3 ? "Next" : "Finish";
-    if (started) {
-      flash(step);
-      (step === 0 ? nameIn : step === 1 ? styleSel : step === 2 ? colsIn : startBtn).focus();
-    }
+    // v3.2.0rc4: Next is not pressable until the name is filled (step 0 only -
+    // later steps keep it live even if the name is later cleared).
+    nextBtn.disabled = step === 0 && !nameIn.value.trim();
+    // v3.2.0rc4: flash+gating run from step 0 even before Start (locked board) -
+    // the name step blinks and locks the rest immediately; only focus needs started.
+    flash(step);
+    if (started) (step === 0 ? nameIn : step === 1 ? styleSel : step === 2 ? colsIn : startBtn).focus();
   }
   nextBtn.addEventListener("click", () => {
     if (locked && !started) { started = true; paint(); return; }
     if (step < 3) { step++; paint(); return; }
     finish();
   });
-  startBtn.addEventListener("click", () => { started = true; paint(); });
+  startBtn.addEventListener("click", () => {
+    // v3.2.0rc4: locked board - Start unlocks first; unlocked board - the Login step's
+    // button raises the login overlay (change user level) behind the minimized dialog.
+    if (locked && !started) { started = true; paint(); return; }
+    if (step === 3 && window.TB_AUTH_ENABLED && window.tbRelock) {
+      window.tbMarkSeen();  // v3.2.0rc4: the login round-trip reloads the page - mark seen at click time, so no timeout race can let the dialog greet again after login
+      // v3.2.0rc4: persist the name/style/grid picked in the dialog before relocking - the
+      // login round-trip used to reload with no cookie written, so the name was lost.
+      // The settings box is hidden here, so closeAndReload would have reloaded (skipped by
+      // its hidden-box guard) - copy into the inputs and write the cookie directly instead.
+      const nm = nameIn.value.trim() || "User";
+      document.getElementById("nameInput").value = nm;
+      styleSel.value && (document.getElementById("styleSelect").value = styleSel.value);
+      document.getElementById("colsInput").value = colsIn.value;
+      document.getElementById("rowsInput").value = rowsIn.value;
+      document.getElementById("rotInput").checked = rotIn.checked;
+      window.tbWriteCookie && window.tbWriteCookie(nm, styleSel.value, colsIn.value, rowsIn.value, rotIn.checked ? 1 : 0);
+      window.tbCookiePrefill(inputs);  // v3.2.0rc4: the welcome inputs just became the cookie - re-read it back so the dialog never holds a stale value the settings box would later re-save
+      dlg.classList.add("wc-min"); ov.classList.add("wc-min-out");  // same minimize-out as Finish, but no save/reload
+      setTimeout(() => {
+        ov.classList.add("hidden"); ov.setAttribute("aria-hidden", "true");
+        window.tbRelock(true);
+      }, 380);
+    }
+  });
   nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); nextBtn.click(); } });
+  nameIn.addEventListener("input", () => { nextBtn.disabled = step === 0 && !nameIn.value.trim(); });  // v3.2.0rc4: live Next enable/disable while typing
   function finish() {
     // Copy into the settings inputs, then let the gear's own save+reload persist them.
     document.getElementById("nameInput").value = nameIn.value.trim() || "User";
@@ -2438,6 +2497,11 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     document.getElementById("colsInput").value = colsIn.value;
     document.getElementById("rowsInput").value = rowsIn.value;
     document.getElementById("rotInput").checked = rotIn.checked;
+    // v3.2.0rc4: write the cookie immediately on Finish too (same as the Login branch) -
+    // tbCloseAndReload's hidden-box guard used to skip the write on a locked board, so the
+    // name never reached chat.txt. The direct write is idempotent with the later save.
+    window.tbWriteCookie && window.tbWriteCookie(nameIn.value.trim() || "User", styleSel.value, colsIn.value, rowsIn.value, rotIn.checked ? 1 : 0);
+    window.tbCookiePrefill(inputs);  // keep the dialog inputs in sync with the just-written cookie
     dlg.classList.add("wc-min"); ov.classList.add("wc-min-out");
     setTimeout(() => {
       ov.classList.add("hidden"); ov.setAttribute("aria-hidden", "true");
@@ -2474,6 +2538,10 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     if (styleSel.options.length) styleSel.value = window.DEFAULT_STYLE;  // options may not have landed from /styles yet - the settings IIFE re-preselects once they do
     if (window.matchMedia("(max-width: 700px)").matches) colsIn.value = 1;  // v1.17.0 phone rule, same as the old box prefill
     paint();
+    // v3.2.0rc4: re-measure the connector on the next frame - the overlay just left
+    // display:none in this same tick, so a browser that still reports stale rects here
+    // would draw (or skip) the step-0 line with wrong geometry.
+    requestAnimationFrame(() => flash(step));
   };
 })();
 </script>
@@ -2497,7 +2565,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   // default, so a Finish with all-default choices would leave no main cookie and the
   // dialog would reappear forever - the marker breaks that loop without changing the
   // main cookie's lean format.
-  function seen() { return document.cookie.split(";").some(p => p.trim() === FIRST_SEEN); }
+  function seen() { return document.cookie.split(";").some(p => p.trim().startsWith(FIRST_SEEN + "=")); }  // v3.2.0rc4: match the cookie NAME - the old === FIRST_SEEN compared against "tiltboard_seen" but the stored pair is "tiltboard_seen=1", so seen() was never true and the welcome dialog greeted again after the login round-trip
   function markSeen() { document.cookie = FIRST_SEEN + "=1;path=/;max-age=31536000"; }
   const icon = document.getElementById("settingsIcon");
   const box = document.getElementById("settingsBox");
@@ -2524,16 +2592,26 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     return Number.isFinite(n) && n >= 1 && n <= max ? n : def;
   }
 
+  // v3.2.0rc4: one rot read-rule for the whole page - cookie value if present, else the
+  // config.json default. The old rule only ever stored "0", so with a server default of 1
+  // an uncheck wrote rot=0 but a re-check wrote NOTHING (1 === default) - the cookie kept
+  // rot=0 and every later save re-derived the same string: the one-way rotation trap.
+  function rotRead(s) { return s && s.get("rot") !== null ? parseInt(s.get("rot"), 10) : window.DEFAULT_ROTATION; }
   function writeCookie(name, style, colsRaw, rowsRaw, rot) {
+    // v3.2.0rc4: PURE build - no merge of the old cookie. The cookie only ever holds these
+    // 5 keys and every caller (gear save, welcome Finish/Login) passes all 5, so a merge
+    // could only re-insert a stale value that a return-to-default write (rows=5, rot=1,
+    // ...) skips by design - that was the one-way rows trap. Absence from the cookie now
+    // simply means "default".
     const params = new URLSearchParams();
     // Inputs hand over strings - normalize before the default comparison,
     // otherwise "35" !== 35 and every reload writes a pointless cookie.
     const cols = parseInt(colsRaw, 10), rows = parseInt(rowsRaw, 10);
     if (name !== DEFAULT_NAME) params.set("name", name);
     if (style && style !== window.DEFAULT_STYLE) params.set("style", style);
-    if (cols !== window.DEFAULT_COLUMNS) params.set("cols", cols);  // defaults stay cookie-free
-    if (rows !== window.DEFAULT_ROWS) params.set("rows", rows);
-    if (rot !== window.DEFAULT_ROTATION) params.set("rot", rot);    // v3.2.0rc3: same rule - 1 is the usual default, only 0 gets written
+    if (Number.isFinite(cols) && cols !== window.DEFAULT_COLUMNS) params.set("cols", cols);  // defaults stay cookie-free - NaN (empty input) falls through, never into the cookie string
+    if (Number.isFinite(rows) && rows !== window.DEFAULT_ROWS) params.set("rows", rows);
+    if (rot !== window.DEFAULT_ROTATION) params.set("rot", rot);    // v3.2.0rc4: symmetric - both 0 and 1 get written when they differ from the server default
     document.cookie = params.toString()
       ? COOKIE + "=" + encodeURIComponent(params.toString()) + ";path=/"
       : COOKIE + "=;path=/;max-age=0";  // back to defaults -> forget the cookie
@@ -2546,7 +2624,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   const style = (saved && saved.get("style")) || window.DEFAULT_STYLE;
   let cols = cleanGrid(saved && saved.get("cols"), window.DEFAULT_COLUMNS, 100); // v1.17.0: mobile first-visit default may lower this
   const rows = cleanGrid(saved && saved.get("rows"), window.DEFAULT_ROWS, 1000);
-  const rot = saved && saved.get("rot") === "0" ? 0 : window.DEFAULT_ROTATION;  // v3.2.0rc3: only "0" is ever stored, anything else = default
+  const rot = rotRead(saved);  // v3.2.0rc4: same rule as every prefill path (cookie wins, config.json as fallback)
 
   if (saved) {  // remember this visitor's theme - no server round-trip needed
     document.getElementById("theme").href = "/style.css?name=" + encodeURIComponent(style);
@@ -2556,32 +2634,58 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
   // HTML + JS appends), and an inline custom property cannot be beaten by a class rule -
   // so the only override that also straightens already-rendered cards is a stylesheet rule
   // with !important. One rule, zero changes to either render path.
-  if (rot !== window.DEFAULT_ROTATION) {
+  if (rot === 0) {  // v3.2.0rc4: straighten whenever the effective rot is 0 - the old
+                    // rot !== DEFAULT_ROTATION test missed exactly the re-check-then-uncheck trap it caused
     const rs = document.createElement("style");
     rs.textContent = ".tilt { --tilt: 0deg !important; }";
     document.head.appendChild(rs);
   }
 
   function closeAndReload() {  // persist the current box values, then apply them
+    if (box.classList.contains("hidden")) { location.reload(); return; }  // v3.2.0rc4: a closed box's inputs are stale - never save from them (merge alone would have kept old values, but a deliberate reset would be impossible)
     writeCookie(nameInput.value.trim() || DEFAULT_NAME, styleSelect.value,
                 colsInput.value, rowsInput.value, rotInput.checked ? 1 : 0);
     location.reload();
   }
   window.tbCloseAndReload = closeAndReload;  // v3.2.0rc4: the welcome dialog saves through this - a direct call, not a gear toggle
+  window.tbWriteCookie = writeCookie;  // v3.2.0rc4: the welcome Login step saves without a reload (the login round-trip reloads anyway)
+  window.tbCookiePrefill = function (tgt) {  // v3.2.0rc4: copy the cookie (fresh read) into a set of input elements under the keys name/style/cols/rows/rot - the welcome dialog calls this right after writing, so its own inputs never hold a value the settings box would later re-save over the cookie
+    const s = readCookie();
+    tgt.name.value = (s && s.get("name")) || DEFAULT_NAME;
+    if (s && s.get("style")) tgt.style.value = s.get("style");
+    tgt.cols.value = cleanGrid(s && s.get("cols"), window.DEFAULT_COLUMNS, 100);
+    tgt.rows.value = cleanGrid(s && s.get("rows"), window.DEFAULT_ROWS, 1000);
+    tgt.rot.checked = rotRead(s) === 1;
+  };
   window.tbMarkSeen = markSeen;
 
   icon.addEventListener("click", () => {
-    if (box.classList.contains("hidden")) {  // opening: prefill from cookie/defaults
-      nameInput.value = name;
-      styleSelect.value = style;             // an empty select would show its first option
-      colsInput.value = cols;                // grid prefills the same way (v1.7.0)
-      rowsInput.value = rows;
-      rotInput.checked = rot === 1;          // v3.2.0rc3: rotation checkbox prefills from cookie/default
+    if (box.classList.contains("hidden")) {  // opening: prefill from cookie (fresh read) with config.json as fallback
+      const s = readCookie();                // v3.2.0rc4: re-read at click time - the load-time snapshot can be stale (cookie written after page load)
+      nameInput.value = (s && s.get("name")) || DEFAULT_NAME;
+      styleSelect.value = (s && s.get("style")) || window.DEFAULT_STYLE;  // an empty select would show its first option
+      colsInput.value = cleanGrid(s && s.get("cols"), window.DEFAULT_COLUMNS, 100);
+      rowsInput.value = cleanGrid(s && s.get("rows"), window.DEFAULT_ROWS, 1000);
+      rotInput.checked = rotRead(s) === 1;  // v3.2.0rc4: fresh read - cookie value wins, config.json only as fallback
       if (document.getElementById("welcomeOverlay") && !seen()) markSeen();  // v3.2.0rc4: opening the box by hand also counts as welcomed - the dialog must not stack on top of it
       box.classList.remove("hidden");
       box.setAttribute("aria-hidden", "false");
+      showSettingsHint();                  // v3.2.0rc4: the old hint line became a toast - show it briefly on open
     } else closeAndReload();               // closing = save + reload with new style
   });
+
+  // v3.2.0rc4: toast helper - shown on gear-open, fades itself after 3s; re-arming is safe (timer reset).
+  let settingsHintTimer = 0;
+  function showSettingsHint() {
+    const h = document.getElementById("settingsHint");
+    if (!h) return;
+    h.classList.remove("hidden", "fade");
+    clearTimeout(settingsHintTimer);
+    settingsHintTimer = setTimeout(() => {
+      h.classList.add("fade");
+      setTimeout(() => h.classList.add("hidden"), 420);
+    }, 3000);
+  }
 
   nameInput.addEventListener("keydown", (e) => { if (e.key === "Enter") closeAndReload(); });
   colsInput.addEventListener("keydown", (e) => { if (e.key === "Enter") closeAndReload(); });
@@ -4712,7 +4816,15 @@ html.tb-loaded body { visibility: visible; }
 #settingsBox input, #settingsBox select { padding: 6px 10px; border-radius: 8px;
   border: 1px solid var(--line, #ccc); background: var(--field, #fff); color: inherit; font-size: 14px; }
 #settingsBox input[type="checkbox"] { padding: 0; width: 17px; height: 17px; accent-color: var(--accent, #4a7cff); cursor: pointer; }  /* v3.2.0rc3: the Rotation checkbox - keep it a compact square, not a full-width text field */
-#settingsBox .hint { margin: 0; flex-basis: 100%; width: 100%; opacity: .65; font-size: 12px; }
+/* v3.2.0rc4: gear-open toast - was #settingsBox .hint, now a short-lived bubble under the gear that fades itself out */
+#settingsHint { position: fixed; top: 60px; right: 14px; z-index: 60; max-width: 260px;
+  padding: 8px 12px; border-radius: 10px; font-size: 12px; line-height: 1.4;
+  background: var(--panel, #fff); color: var(--ink, #333); box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  animation: settingsHintIn .25s ease-out; }
+#settingsHint.hidden { display: none; }
+#settingsHint.fade { animation: settingsHintOut .4s ease-in forwards; }
+@keyframes settingsHintIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+@keyframes settingsHintOut { to { opacity: 0; transform: translateY(-6px); } }
 .hidden { display: none !important; }
 /* attachment affordances shared by every theme (visuals live in the stylesheets) */
 button#attachBtn { flex: none; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 19px;
@@ -4888,15 +5000,18 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
   padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #999);
   background: var(--field, #fff); color: inherit; font-size: 14px; }
 #welcomeDialog .row input[type="checkbox"] { flex: 0 0 auto; width: 17px; height: 17px; }
-#welcomeDialog .row.wc-flash { animation: wcFlash 1.1s ease-in-out 2; border-radius: 8px; }
+#welcomeDialog .row.wc-flash { animation: wcFlash 1.1s ease-in-out infinite; border-radius: 8px; }
 @keyframes wcFlash {
   0%, 100% { box-shadow: 0 0 0 0 rgba(255, 200, 0, 0); background: transparent; }
   50% { box-shadow: 0 0 0 4px rgba(255, 200, 0, .55); background: rgba(255, 200, 0, .12); } }
 /* v3.2.0rc4: hint bubble + connector line + login-step flash (colors set per step in JS) */
-#welcomeHint { border: 2px solid transparent; border-radius: 10px; padding: 8px 12px;
+#welcomeHint { border: 2px solid transparent; border-radius: 10px; padding: 8px 12px; margin-bottom: 22px;
   color: #fff; text-shadow: 0 1px 1px rgba(0,0,0,.35); transition: background .25s, border-color .25s; }
-#wcLink { position: absolute; display: none; pointer-events: none; }
-#welcomeDialog.wc-flash-btns #wcBtns { animation: wcFlash 1.1s ease-in-out 2; border-radius: 8px; }
+#wcLink { position: absolute; display: none; pointer-events: none; z-index: 1; border-radius: 2px; }
+#welcomeDialog.wc-flash-btns #wcBtns { animation: wcFlash 1.1s ease-in-out infinite; border-radius: 8px; }
+/* v3.2.0rc4: rows gated by the current step (not fillable yet) are dimmed */
+#welcomeDialog .row.wc-locked label { opacity: .45; }
+#welcomeDialog .row.wc-locked input, #welcomeDialog .row.wc-locked select { opacity: .5; }
 /* v3.2.0rc4: after the dialog flies into the gear, the gear itself flashes 3x so the
    visitor knows where the settings went. */
 #settingsIcon.wc-gear-flash { animation: wcGearFlash .9s ease-in-out 3; }
