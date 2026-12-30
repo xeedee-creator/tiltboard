@@ -2239,6 +2239,25 @@ window.TB_AUTH_MODE = __AUTH_MODE__;
   <p class="hint">Changes are saved to your browser (cookie) and applied on reload.</p>
 </div>
 
+<!-- v3.2.0rc4: first-visit onboarding - a visitor without the tiltboard cookie gets this
+     welcome dialog instead of the auto-opened settings box. Same .dialog anatomy as the
+     login/delete dialogs, so every theme styles it for free. The Next button walks a short
+     tour (name -> theme -> grid -> login) flashing each control; Finish closes it and the
+     box flies into the settings gear (same cookie-save + reload path as the gear). -->
+<div id="welcomeOverlay" class="hidden" aria-hidden="true">
+  <div class="dialog" id="welcomeDialog" role="alertdialog" aria-modal="true"
+       aria-labelledby="welcomeTitle">
+    <p id="welcomeTitle"><b>Tiltboard</b> &mdash; welcome! First time here?</p>
+    <p class="hint" id="welcomeHint">Pick a name &mdash; it labels every message you post, so others know who said what.</p>
+    <div class="row" id="wcName"><label for="wcNameInput">Name</label><input id="wcNameInput" type="text" maxlength="30" autocomplete="off"></div>
+    <div class="row" id="wcStyle"><label for="wcStyleSelect">Style</label><select id="wcStyleSelect"></select></div>
+    <div class="row" id="wcCols"><label for="wcColsInput">Columns</label><input id="wcColsInput" type="number" min="1" max="100"></div>
+    <div class="row" id="wcRows"><label for="wcRowsInput">Rows</label><input id="wcRowsInput" type="number" min="1" max="1000"></div>
+    <div class="row" id="wcRot"><label for="wcRotInput" title="Unchecked: every card renders perfectly straight, no random tilt">Rotation</label><input id="wcRotInput" type="checkbox"></div>
+    <div class="btns" id="wcBtns"><button id="wcStart" type="button" hidden>Start</button><button id="wcNext" type="button">Next</button></div>
+  </div>
+</div>
+
 <div id="confirmOverlay" class="hidden" aria-hidden="true">
   <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="delMsg">
     <p id="delMsg"></p>
@@ -2334,6 +2353,78 @@ window.TB_AUTH_ENABLED = __AUTH_ENABLED__;  // auth configured at all - Login bu
     });
   }
 </script>
+<script>/* v3.2.0rc4: first-visit onboarding. Runs only when the settings IIFE found no
+   cookie (it calls tbWelcomeStart); the dialog owns name/style/grid/rotation, walks a
+   3-step flashing tour on Next, and its final Finish copies the values into the settings
+   inputs, flies into the gear, then saves via the gear's own save+reload path. A locked
+   board (TB_AUTH_MODE) shows a Start button first so the login screen is not buried. */
+(function () {
+  const ov = document.getElementById("welcomeOverlay");
+  if (!ov) return;
+  const dlg = document.getElementById("welcomeDialog");
+  const hint = document.getElementById("welcomeHint");
+  const nextBtn = document.getElementById("wcNext");
+  const startBtn = document.getElementById("wcStart");
+  const rows = ["wcName", "wcStyle", "wcCols", "wcRows", "wcRot"].map(id => document.getElementById(id));
+  const nameIn = document.getElementById("wcNameInput");
+  const styleSel = document.getElementById("wcStyleSelect");
+  const colsIn = document.getElementById("wcColsInput"), rowsIn = document.getElementById("wcRowsInput");
+  const rotIn = document.getElementById("wcRotInput");
+  const locked = !!window.TB_AUTH_MODE;
+  // Tour: 0 = name, 1 = style, 2 = grid+rotation, 3 = login (or Finish). Step 0 is the
+  // resting state (no flash); Next flashes the row group it is explaining.
+  const HINTS = [
+    "Pick a name \u2014 it labels every message you post, so others know who said what.",
+    "Choose a theme \u2014 it restyles the whole page.",
+    "Set the grid: how many cards per row and per page. Rotation: uncheck it for perfectly straight cards.",
+  ];
+  let step = 0, started = !locked;
+  function flash(i) {
+    rows.forEach(r => r.classList.remove("wc-flash"));
+    if (i < 0 || i > 2) return;
+    const group = i === 2 ? rows.slice(2) : [rows[i]];
+    group.forEach(r => { void r.offsetWidth; r.classList.add("wc-flash"); });
+  }
+  function paint() {
+    hint.textContent = step < 3 ? HINTS[step] : (locked
+      ? "Almost done \u2014 press Start to unlock the board (password comes next)."
+      : "Ready! Press Finish \u2014 the dialog tucks itself into the gear icon.");
+    startBtn.hidden = !(locked && !started);
+    nextBtn.hidden = locked && !started;
+    nextBtn.textContent = step < 3 ? "Next" : "Finish";
+    if (started) { flash(step); (step === 0 ? nameIn : step === 1 ? styleSel : colsIn).focus(); }
+  }
+  nextBtn.addEventListener("click", () => {
+    if (locked && !started) { started = true; paint(); return; }
+    if (step < 3) { step++; paint(); return; }
+    finish();
+  });
+  startBtn.addEventListener("click", () => { started = true; paint(); });
+  nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); nextBtn.click(); } });
+  function finish() {
+    // Copy into the settings inputs, then let the gear's own save+reload persist them.
+    document.getElementById("nameInput").value = nameIn.value.trim() || "User";
+    styleSel.value && (document.getElementById("styleSelect").value = styleSel.value);
+    document.getElementById("colsInput").value = colsIn.value;
+    document.getElementById("rowsInput").value = rowsIn.value;
+    document.getElementById("rotInput").checked = rotIn.checked;
+    dlg.classList.add("wc-min"); ov.classList.add("wc-min-out");
+    setTimeout(() => {
+      ov.classList.add("hidden"); ov.setAttribute("aria-hidden", "true");
+      window.tbMarkSeen();  // the dialog was completed - never show it again
+      // The settings IIFE exposes its own save+reload (writeCookie + location.reload),
+      // so the persist path is a direct call - no gear-toggle trick that could open the box.
+      (window.tbCloseAndReload || function () { document.getElementById("settingsIcon").click(); })();
+    }, 380);
+  }
+  window.tbWelcomeStart = function () {
+    window.tbMarkSeen();  // shown at all = this browser has been welcomed (all-default Finish writes no main cookie, so without this marker the dialog would return on every reload)
+    ov.classList.remove("hidden"); ov.setAttribute("aria-hidden", "false");
+    if (window.matchMedia("(max-width: 700px)").matches) colsIn.value = 1;  // v1.17.0 phone rule, same as the old box prefill
+    paint();
+  };
+})();
+</script>
 <script>window.DEFAULT_STYLE = "__DEFAULT_STYLE__";
 window.DEFAULT_ROWS = __DEFAULT_ROWS__;
 window.DEFAULT_COLUMNS = __DEFAULT_COLUMNS__;
@@ -2348,7 +2439,14 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
 <script>
 // Settings live in a browser cookie - the server never sees them.
 (function () {
-  const COOKIE = "tiltboard", DEFAULT_NAME = "User";
+  const COOKIE = "tiltboard", DEFAULT_NAME = "User", FIRST_SEEN = "tiltboard_seen";
+  // v3.2.0rc4: a separate, tiny marker cookie says "this browser has been through the
+  // welcome dialog". The main cookie is only written when a value differs from the
+  // default, so a Finish with all-default choices would leave no main cookie and the
+  // dialog would reappear forever - the marker breaks that loop without changing the
+  // main cookie's lean format.
+  function seen() { return document.cookie.split(";").some(p => p.trim() === FIRST_SEEN); }
+  function markSeen() { document.cookie = FIRST_SEEN + "=1;path=/;max-age=31536000"; }
   const icon = document.getElementById("settingsIcon");
   const box = document.getElementById("settingsBox");
   const nameInput = document.getElementById("nameInput");
@@ -2391,6 +2489,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
 
   // First visit: pre-fill from cookie or defaults, then reveal the settings box below.
   const saved = readCookie();
+  const firstVisit = !saved && !seen();  // v3.2.0rc4: no cookie AND not yet welcomed
   const name = (saved && saved.get("name")) || DEFAULT_NAME;
   const style = (saved && saved.get("style")) || window.DEFAULT_STYLE;
   let cols = cleanGrid(saved && saved.get("cols"), window.DEFAULT_COLUMNS, 100); // v1.17.0: mobile first-visit default may lower this
@@ -2416,6 +2515,8 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
                 colsInput.value, rowsInput.value, rotInput.checked ? 1 : 0);
     location.reload();
   }
+  window.tbCloseAndReload = closeAndReload;  // v3.2.0rc4: the welcome dialog saves through this - a direct call, not a gear toggle
+  window.tbMarkSeen = markSeen;
 
   icon.addEventListener("click", () => {
     if (box.classList.contains("hidden")) {  // opening: prefill from cookie/defaults
@@ -2424,6 +2525,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       colsInput.value = cols;                // grid prefills the same way (v1.7.0)
       rowsInput.value = rows;
       rotInput.checked = rot === 1;          // v3.2.0rc3: rotation checkbox prefills from cookie/default
+      if (document.getElementById("welcomeOverlay") && !seen()) markSeen();  // v3.2.0rc4: opening the box by hand also counts as welcomed - the dialog must not stack on top of it
       box.classList.remove("hidden");
       box.setAttribute("aria-hidden", "false");
     } else closeAndReload();               // closing = save + reload with new style
@@ -2443,11 +2545,19 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
       opt.value = opt.textContent = s;
       styleSelect.appendChild(opt);
     }
+    // v3.2.0rc4: the welcome dialog keeps its own <select> - mirror the same list into it
+    const wcSel = document.getElementById("wcStyleSelect");
+    if (wcSel) for (const s of list) {
+      const opt = document.createElement("option");
+      opt.value = opt.textContent = s;
+      wcSel.appendChild(opt);
+    }
     // Preselect the visitor's theme (cookie or server default): a freshly
     // populated <select> shows its FIRST option until .value is set, so without
     // this line the dropdown always opened on 'classic'.
     if (![...styleSelect.options].some(o => o.value === style)) styleSelect.value = window.DEFAULT_STYLE;
     else styleSelect.value = style;
+    if (wcSel) wcSel.value = style;  // same preselect for the welcome dialog's own dropdown
   });
 
   // Requirement: a non-default name prefixes every new post as "Mark: Hello!".
@@ -2461,7 +2571,7 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     // v1.18.0: prefixing moved into the submit loop below - one attempt posts N files, so it must happen once per file, not once per submit event
   });
 
-  if (!saved) {  // first visit: show the settings box so choices can be made
+  if (firstVisit) {  // first visit: show the settings box so choices can be made
     // v1.17.0: a phone gets one column by default - full-width cards stacked
     // vertically, because several columns per line would be too small to read on a
     // narrow screen. Existing visitors are untouched (saved != null), and this
@@ -2471,8 +2581,15 @@ else if (window.TB_NODL) { document.querySelectorAll(".del").forEach(function (e
     colsInput.value = cols;       // shown without a click, so its inputs would stay empty
     rowsInput.value = rows;       // (the style dropdown prefills itself once /styles lands)
     rotInput.checked = rot === 1; // v3.2.0rc3: same prefill as the icon-open path
-    box.classList.remove("hidden");
-    box.setAttribute("aria-hidden", "false");
+    // v3.2.0rc4: the welcome dialog supersedes the auto-opened settings box - it owns
+    // the same choices and ends by saving through closeAndReload(), so the box only
+    // stays a fallback for the rare case the dialog markup is missing.
+    if (document.getElementById("welcomeOverlay")) {
+      window.tbWelcomeStart && window.tbWelcomeStart();
+    } else {
+      box.classList.remove("hidden");
+      box.setAttribute("aria-hidden", "false");
+    }
   }
 
   // Attachments (v1.18.0): any number of files wait as chips in the composer
@@ -4706,6 +4823,28 @@ button#emojiBtn:hover { transform: scale(1.12) rotate(-8deg); transition: transf
   color: inherit; font-size: 14px; }
 #loginGo { width: 100%; margin-top: 6px; }
 #delNo:hover { opacity: .75; }
+/* v3.2.0rc4: first-visit welcome dialog - reuses the .dialog anatomy; rows mirror the
+   settings box, the tour flashes one row at a time, and the close animation shrinks the
+   dialog into the fixed gear button (top 12px, right 14px) before the settings save+reload. */
+#welcomeOverlay { position: fixed; inset: 0; z-index: 80; display: flex;
+  align-items: center; justify-content: center; background: rgba(0, 0, 0, .45); }
+#welcomeOverlay.hidden { display: none !important; }
+#welcomeDialog { width: min(360px, 90vw); transition: none; }
+#welcomeDialog .row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+#welcomeDialog .row label { flex: 0 0 68px; font-size: 13px; }
+#welcomeDialog .row input, #welcomeDialog .row select { flex: 1; min-width: 0; box-sizing: border-box;
+  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line, #999);
+  background: var(--field, #fff); color: inherit; font-size: 14px; }
+#welcomeDialog .row input[type="checkbox"] { flex: 0 0 auto; width: 17px; height: 17px; }
+#welcomeDialog .row.wc-flash { animation: wcFlash 1.1s ease-in-out 2; border-radius: 8px; }
+@keyframes wcFlash {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 200, 0, 0); background: transparent; }
+  50% { box-shadow: 0 0 0 4px rgba(255, 200, 0, .55); background: rgba(255, 200, 0, .12); } }
+#welcomeDialog.wc-min { transform-origin: top right; animation: wcMin .38s ease-in forwards; }
+@keyframes wcMin {
+  to { transform: translate(42vw, -42vh) scale(.06); opacity: .2; } }
+#welcomeOverlay.wc-min-out { animation: wcFade .38s ease-in forwards; }
+@keyframes wcFade { to { opacity: 0; } }
 /* v2.1.x: screen-reader-only helper (login form's hidden username field) */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
